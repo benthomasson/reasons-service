@@ -108,7 +108,16 @@ async def list_domains(
     limit, offset = max(1, min(limit, 1000)), max(0, offset)
     user = request.state.user
 
-    if user.role == Role.ADMIN or user.identity in ("api", "dev"):
+    api_key_domain_ids = getattr(request.state, "api_key_domain_ids", None)
+    if api_key_domain_ids is not None:
+        if "*" in api_key_domain_ids:
+            query = select(Domain)
+            count_query = select(func.count()).select_from(Domain)
+        else:
+            uuids = [UUID(d) for d in api_key_domain_ids]
+            query = select(Domain).where(Domain.id.in_(uuids))
+            count_query = select(func.count()).select_from(Domain).where(Domain.id.in_(uuids))
+    elif user.role == Role.ADMIN or user.identity in ("api", "dev"):
         query = select(Domain)
         count_query = select(func.count()).select_from(Domain)
     else:
