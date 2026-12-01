@@ -21,7 +21,7 @@ class CreateKeyRequest(BaseModel):
     name: str
     role: str = "editor"
     scopes: list[str] = []
-    domain_ids: list[str] = []
+    domain_ids: list[str] = ["*"]
     expires_in_days: int | None = None
 
 

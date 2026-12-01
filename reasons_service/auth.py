@@ -274,6 +274,11 @@ async def resolve_domain_role(
     if user.role == Role.ADMIN or user.identity in ("api", "dev", "public"):
         return user
 
+    api_key_domain_ids = getattr(request.state, "api_key_domain_ids", None)
+    if api_key_domain_ids is not None:
+        if "*" not in api_key_domain_ids and str(domain_id) not in api_key_domain_ids:
+            raise HTTPException(status_code=403, detail="API key not authorized for this domain")
+
     from reasons_service.db.models import Domain, DomainMember
     from uuid import UUID
 
