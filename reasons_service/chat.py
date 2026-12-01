@@ -140,7 +140,8 @@ def _execute_tool(tool_name: str, args: dict, domain_ids: list[UUID], visible_to
         elif tool_name == "explain_belief":
             for did in domain_ids:
                 result = rms_api.explain_node(did, args["belief_id"], visible_to=visible_to)
-                if result and result.get("id"):
+                if result and result.get("steps") is not None:
+                    result["id"] = args["belief_id"]
                     return json.dumps(result)
             return json.dumps({"error": "Belief not found in any domain"})
         elif tool_name == "list_topics":
