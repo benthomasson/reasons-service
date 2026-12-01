@@ -284,6 +284,22 @@ class Topic(Base):
     domain = relationship("Domain", back_populates="topics")
 
 
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    name = Column(String, nullable=False)
+    key_hash = Column(String, nullable=False, unique=True)
+    role = Column(String, nullable=False, default="editor")
+    scopes = Column(JSON, default=list)
+    domain_ids = Column(JSON, default=list)
+    created_by = Column(String, nullable=False)
+    revoked = Column(Boolean, nullable=False, default=False, server_default="false")
+    last_used_at = Column(DateTime(timezone=True))
+    expires_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class McpClient(Base):
     __tablename__ = "mcp_clients"
 

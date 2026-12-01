@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from reasons_service.config import settings
 from reasons_service.db.connection import get_session
-from reasons_service.db.models import User, Tenant, TenantMember
+from reasons_service.db.models import ApiKey, User, Tenant, TenantMember
 from reasons_service.rbac import UserInfo, Role
 
 logger = logging.getLogger(__name__)
@@ -323,13 +323,37 @@ async def verify_auth(
 ) -> UserInfo:
     """Authenticate via bearer token, Google ID token, OAuth session, or dev-mode bypass."""
 
-    # 1. Static API key (programmatic access)
+    # 1. Static API key (programmatic access — legacy, full admin)
     if credentials and settings.api_key and hmac.compare_digest(credentials.credentials, settings.api_key):
         user = UserInfo(identity="api", role=Role.ADMIN)
         request.state.user = user
         return user
 
-    # 2. MCP access token (issued by our MCP OAuth provider)
+    # 2. Database API key (scoped programmatic access)
+    if credentials:
+        import hashlib
+        from datetime import datetime, timezone
+        key_hash = hashlib.sha256(credentials.credentials.encode()).hexdigest()
+        result = await session.execute(
+            select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked == False)  # noqa: E712
+        )
+        api_key = result.scalar_one_or_none()
+        if api_key:
+            if api_key.expires_at and api_key.expires_at < datetime.now(timezone.utc):
+                raise HTTPException(status_code=401, detail="API key expired")
+            api_key.last_used_at = datetime.now(timezone.utc)
+            await session.commit()
+            domain_ids = api_key.domain_ids or []
+            user = UserInfo(
+                identity=f"apikey:{api_key.name}",
+                role=api_key.role,
+            )
+            request.state.user = user
+            request.state.api_key_scopes = api_key.scopes or []
+            request.state.api_key_domain_ids = domain_ids
+            return user
+
+    # 3. MCP access token (issued by our MCP OAuth provider)
     if credentials:
         email = await _verify_mcp_access_token(credentials.credentials)
         if email:
