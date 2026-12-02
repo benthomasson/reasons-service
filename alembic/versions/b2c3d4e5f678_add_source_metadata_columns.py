@@ -15,13 +15,18 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _has_column(table, column):
+    from sqlalchemy import inspect
+    return column in [c["name"] for c in inspect(op.get_bind()).get_columns(table)]
+
+
 def upgrade() -> None:
-    op.add_column('sources', sa.Column('title', sa.String(), nullable=True))
-    op.add_column('sources', sa.Column('description', sa.Text(), nullable=True))
-    op.add_column('sources', sa.Column('author', sa.String(), nullable=True))
-    op.add_column('sources', sa.Column('content_type', sa.String(), nullable=True))
-    op.add_column('sources', sa.Column('added_by', sa.String(), nullable=True))
-    op.add_column('sources', sa.Column('license', sa.String(), nullable=True))
+    for col_name, col_type in [
+        ('title', sa.String()), ('description', sa.Text()), ('author', sa.String()),
+        ('content_type', sa.String()), ('added_by', sa.String()), ('license', sa.String()),
+    ]:
+        if not _has_column('sources', col_name):
+            op.add_column('sources', sa.Column(col_name, col_type, nullable=True))
 
 
 def downgrade() -> None:

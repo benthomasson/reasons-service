@@ -15,11 +15,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    exists = bind.execute(
-        sa.text("SELECT 1 FROM information_schema.tables WHERE table_name = 'tasks'")
-    ).fetchone()
-    if exists:
+    from sqlalchemy import inspect
+    if "tasks" in inspect(op.get_bind()).get_table_names():
         return
 
     op.create_table(

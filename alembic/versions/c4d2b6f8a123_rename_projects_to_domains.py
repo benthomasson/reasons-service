@@ -32,17 +32,38 @@ _FK_TABLES = [
 ]
 
 
+def _has_table(name):
+    from sqlalchemy import inspect
+    return name in inspect(op.get_bind()).get_table_names()
+
+
+def _has_column(table, column):
+    from sqlalchemy import inspect
+    cols = [c["name"] for c in inspect(op.get_bind()).get_columns(table)]
+    return column in cols
+
+
 def upgrade() -> None:
+    if not _has_table("projects"):
+        return
     op.rename_table("projects", "domains")
-    op.alter_column("domains", "domain", new_column_name="description")
+    if _has_column("domains", "domain"):
+        op.alter_column("domains", "domain", new_column_name="description")
     for table in _FK_TABLES:
-        op.alter_column(table, "project_id", new_column_name="domain_id")
-    op.alter_column("entry_sources", "entry_project_id", new_column_name="entry_domain_id")
+        if _has_table(table) and _has_column(table, "project_id"):
+            op.alter_column(table, "project_id", new_column_name="domain_id")
+    if _has_table("entry_sources") and _has_column("entry_sources", "entry_project_id"):
+        op.alter_column("entry_sources", "entry_project_id", new_column_name="entry_domain_id")
 
 
 def downgrade() -> None:
-    op.alter_column("entry_sources", "entry_domain_id", new_column_name="entry_project_id")
+    if not _has_table("domains"):
+        return
+    if _has_table("entry_sources") and _has_column("entry_sources", "entry_domain_id"):
+        op.alter_column("entry_sources", "entry_domain_id", new_column_name="entry_project_id")
     for table in reversed(_FK_TABLES):
-        op.alter_column(table, "domain_id", new_column_name="project_id")
-    op.alter_column("domains", "description", new_column_name="domain")
+        if _has_table(table) and _has_column(table, "domain_id"):
+            op.alter_column(table, "domain_id", new_column_name="project_id")
+    if _has_column("domains", "description"):
+        op.alter_column("domains", "description", new_column_name="domain")
     op.rename_table("domains", "projects")

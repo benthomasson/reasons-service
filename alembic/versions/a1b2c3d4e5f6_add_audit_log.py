@@ -16,7 +16,14 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _has_table(name):
+    from sqlalchemy import inspect
+    return name in inspect(op.get_bind()).get_table_names()
+
+
 def upgrade() -> None:
+    if _has_table("audit_log"):
+        return
     op.create_table(
         'audit_log',
         sa.Column('id', sa.UUID(), primary_key=True, server_default=sa.text('gen_random_uuid()')),

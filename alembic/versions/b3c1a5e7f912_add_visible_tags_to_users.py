@@ -15,8 +15,14 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _has_column(table, column):
+    from sqlalchemy import inspect
+    return column in [c["name"] for c in inspect(op.get_bind()).get_columns(table)]
+
+
 def upgrade() -> None:
-    op.add_column('users', sa.Column('visible_tags', sa.JSON(), nullable=True))
+    if not _has_column('users', 'visible_tags'):
+        op.add_column('users', sa.Column('visible_tags', sa.JSON(), nullable=True))
 
 
 def downgrade() -> None:

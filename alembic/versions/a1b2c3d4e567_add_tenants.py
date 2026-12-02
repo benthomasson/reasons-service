@@ -15,7 +15,19 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _has_table(name):
+    from sqlalchemy import inspect
+    return name in inspect(op.get_bind()).get_table_names()
+
+
+def _has_column(table, column):
+    from sqlalchemy import inspect
+    return column in [c["name"] for c in inspect(op.get_bind()).get_columns(table)]
+
+
 def upgrade() -> None:
+    if _has_table("tenants"):
+        return
     # Create tenants table
     op.create_table(
         'tenants',

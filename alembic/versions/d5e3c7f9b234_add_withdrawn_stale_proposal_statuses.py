@@ -15,6 +15,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
     op.execute("ALTER TABLE proposals DROP CONSTRAINT IF EXISTS proposals_status_check")
     op.execute(
         "ALTER TABLE proposals ADD CONSTRAINT proposals_status_check "
@@ -23,6 +26,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
     op.execute("ALTER TABLE proposals DROP CONSTRAINT IF EXISTS proposals_status_check")
     op.execute(
         "ALTER TABLE proposals ADD CONSTRAINT proposals_status_check "

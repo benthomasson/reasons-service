@@ -15,11 +15,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    exists = bind.execute(
-        sa.text("SELECT 1 FROM information_schema.tables WHERE table_name = 'api_keys'")
-    ).fetchone()
-    if exists:
+    from sqlalchemy import inspect
+    if "api_keys" in inspect(op.get_bind()).get_table_names():
         return
 
     op.create_table(
