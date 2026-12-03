@@ -78,7 +78,8 @@ _TIER_SETTINGS = {
 
 
 def _get_limit(tier: str, user) -> int:
-    if user and (user.role == Role.ADMIN or user.identity in ("api", "dev")):
+    if user and (user.role == Role.ADMIN or user.identity in ("api", "dev")
+                 or user.identity.startswith("apikey:")):
         if settings.rate_limit_admin == 0:
             return 0
         return settings.rate_limit_admin
