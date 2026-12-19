@@ -12,9 +12,7 @@ Examples:
     python scripts/load_reasons_db.py ~/git/agents-python-meta-expert/reasons.db meta-expert --description "Cross-domain analysis" --entries-dir ~/git/agents-python-meta-expert/entries ~/git/agents-python-expert/entries ~/git/agents-python-project-expert/entries
 """
 
-import hashlib
 import json
-import re
 import sqlite3
 import sys
 import uuid
@@ -23,61 +21,29 @@ from pathlib import Path
 import psycopg
 
 # Add parent so we can import reasons_service modules
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from import_common import find_entries as _find_entries_common
+from import_common import find_sources as _find_sources_common
 from reasons_service.chunking import chunk_markdown
 
 
 def find_entries(entries_dir: Path) -> list[dict]:
-    """Find all entry markdown files and parse them."""
-    entries = []
-    for md_file in sorted(entries_dir.rglob("*.md")):
-        content = md_file.read_text()
-        rel_path = md_file.relative_to(entries_dir)
+    """Find all entry markdown files and parse them.
 
-        # Extract title from first heading
-        title_match = re.search(r"^#+ (.+)$", content, re.MULTILINE)
-        title = title_match.group(1) if title_match else md_file.stem.replace("-", " ").title()
-
-        topic = md_file.stem
-        h = hashlib.sha256(f"{topic}:{content[:200]}".encode()).hexdigest()[:12]
-
-        entries.append({
-            "id": h,
-            "topic": topic,
-            "title": title,
-            "content": content,
-            "path": str(rel_path),
-        })
-    return entries
+    Delegates to import_common.find_entries so this script produces the
+    same entry identity for a file as every other import path.
+    """
+    return _find_entries_common(entries_dir)
 
 
 def find_sources(sources_dir: Path) -> list[dict]:
-    """Find all source markdown files and parse them."""
-    sources = []
-    for md_file in sorted(sources_dir.rglob("*.md")):
-        content = md_file.read_text()
-        slug = md_file.stem
+    """Find all source markdown files and parse them.
 
-        # Extract URL from YAML frontmatter
-        url = None
-        fm_match = re.match(r"^---\n(.*?)\n---\n", content, re.DOTALL)
-        if fm_match:
-            for line in fm_match.group(1).split("\n"):
-                if line.startswith("source:"):
-                    url = line.replace("source:", "").strip()
-
-        body = content
-        if fm_match:
-            body = content[fm_match.end():]
-        word_count = len(body.split())
-
-        sources.append({
-            "slug": slug,
-            "url": url,
-            "content": content,
-            "word_count": word_count,
-        })
-    return sources
+    Delegates to import_common.find_sources so this script produces the
+    same slug and parsed URL for a file as every other import path.
+    """
+    return _find_sources_common(sources_dir)
 
 
 def _parse_arg(flag: str) -> str | None:

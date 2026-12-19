@@ -5,13 +5,16 @@ A meta-expert has N cluster subdirectories, each with its own sources/, entries/
 and beliefs.md. This script walks all clusters and imports everything into a
 single domain, prefixing source slugs with the cluster name to avoid collisions.
 
+Slug generation and frontmatter parsing come from scripts/import_common.py so
+this script and scripts/import_expert.py produce identical identities for the
+same file.
+
 Usage:
     python scripts/import_meta_expert.py ~/git/redhat-expert --name redhat-expert --domain "Red Hat"
     python scripts/import_meta_expert.py ~/git/redhat-expert --name redhat-expert --domain "Red Hat" --domain-id UUID
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -19,6 +22,11 @@ import sys
 from pathlib import Path
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from import_common import find_entries as _find_entries_common
+from import_common import find_sources as _find_sources_common
+from import_common import warn_missing_dir
 
 DEFAULT_BASE_URL = "http://localhost:8000"
 TOKEN_PATH = Path.home() / ".config" / "expert" / "token.json"
@@ -88,62 +96,21 @@ def parse_beliefs(beliefs_path: Path) -> list[dict]:
 
 
 def find_sources(sources_dir: Path, cluster: str) -> list[dict]:
-    """Find source markdown files, prefixing slugs with cluster name."""
-    sources = []
+    """Find source markdown files, prefixing slugs with cluster name.
 
-    for md_file in sorted(sources_dir.rglob("*.md")):
-        content = md_file.read_text()
-        slug = f"{cluster}/{md_file.stem}"
-
-        # Extract URL from YAML frontmatter (supports both source: and source_url:)
-        url = None
-        fm_match = re.match(r"^---\n(.*?)\n---\n", content, re.DOTALL)
-        if fm_match:
-            for line in fm_match.group(1).split("\n"):
-                if line.startswith("source_url:"):
-                    url = line.replace("source_url:", "").strip()
-                elif line.startswith("source:") and not line.startswith("source_id:"):
-                    url = line.replace("source:", "").strip()
-
-        # Count words (excluding frontmatter)
-        body = content
-        if fm_match:
-            body = content[fm_match.end():]
-        word_count = len(body.split())
-
-        sources.append({
-            "slug": slug,
-            "url": url,
-            "content": content,
-            "word_count": word_count,
-        })
-
-    return sources
+    Delegates to import_common.find_sources, which canonicalizes the
+    cluster-prefixed slug format shared by every import path.
+    """
+    return _find_sources_common(sources_dir, cluster)
 
 
 def find_entries(entries_dir: Path) -> list[dict]:
-    """Find entry markdown files."""
-    entries = []
+    """Find entry markdown files.
 
-    for md_file in sorted(entries_dir.rglob("*.md")):
-        content = md_file.read_text()
-        rel_path = md_file.relative_to(entries_dir)
-
-        title_match = re.search(r"^#+ (.+)$", content, re.MULTILINE)
-        title = title_match.group(1) if title_match else md_file.stem.replace("-", " ").title()
-
-        topic = md_file.stem
-        h = hashlib.sha256(f"{topic}:{content[:200]}".encode()).hexdigest()[:12]
-
-        entries.append({
-            "id": h,
-            "topic": topic,
-            "title": title,
-            "content": content,
-            "path": str(rel_path),
-        })
-
-    return entries
+    Delegates to import_common.find_entries, which produces the same
+    deterministic entry identity as every other import path.
+    """
+    return _find_entries_common(entries_dir)
 
 
 def import_batch(client, domain_id, endpoint, key, items, batch_size=200, timeout=120):
@@ -232,7 +199,7 @@ def main():
 
         # Sources
         sources_dir = cluster_dir / "sources"
-        if sources_dir.is_dir():
+        if warn_missing_dir(sources_dir, f"{cluster} sources"):
             sources = find_sources(sources_dir, cluster)
             print(f"  Sources: {len(sources)} files")
             if sources:
@@ -241,12 +208,10 @@ def main():
                 )
                 print(f"    Imported: {imported}, Skipped: {skipped}")
                 total_sources += imported
-        else:
-            print(f"  Sources: (none)")
 
         # Entries
         entries_dir = cluster_dir / "entries"
-        if entries_dir.is_dir():
+        if warn_missing_dir(entries_dir, f"{cluster} entries"):
             entries = find_entries(entries_dir)
             print(f"  Entries: {len(entries)} files")
             if entries:
@@ -255,8 +220,6 @@ def main():
                 )
                 print(f"    Imported: {imported}, Skipped: {skipped}")
                 total_entries += imported
-        else:
-            print(f"  Entries: (none)")
 
         # Beliefs
         beliefs_path = cluster_dir / "beliefs.md"
@@ -275,7 +238,7 @@ def main():
 
     # 4. Top-level entries (cross-domain analysis, etc.)
     top_entries_dir = repo / "entries"
-    if top_entries_dir.is_dir():
+    if warn_missing_dir(top_entries_dir, "top-level entries"):
         entries = find_entries(top_entries_dir)
         if entries:
             print(f"\n{'='*60}")
@@ -299,6 +262,8 @@ def main():
             )
             print(f"  Imported: {imported}, Skipped: {skipped}")
             total_beliefs += imported
+    else:
+        print(f"WARNING: no beliefs.md at {top_beliefs} — beliefs were NOT imported; the domain may be incomplete.", file=sys.stderr)
 
     # 6. Chunk backfill
     if args.chunk:
