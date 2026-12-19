@@ -80,20 +80,11 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             row = await session.get(McpClient, client_id)
             if row:
                 return _client_from_row(row)
-
-        client = _OpenClient(
-            client_id=client_id,
-            redirect_uris=["https://placeholder.invalid/callback"],
-            token_endpoint_auth_method="none",
-        )
-        async with async_session() as session:
-            session.add(McpClient(
-                client_id=client_id,
-                client_data=client.model_dump(mode="json"),
-                is_open=True,
-            ))
-            await session.commit()
-        return client
+        # Unknown client IDs are not auto-registered: clients must be created
+        # explicitly via register_client() (dynamic client registration).
+        # Returning None makes the MCP auth layer reject the request with an
+        # invalid_client / client_not_found error.
+        return None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         async with async_session() as session:
