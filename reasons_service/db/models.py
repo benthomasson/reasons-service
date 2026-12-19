@@ -309,6 +309,20 @@ class McpClient(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class McpOAuthState(Base):
+    """Pending OAuth state (in-flight authorizations and issued authorization
+    codes) shared across workers via the database, so any worker can serve
+    the /oauth/callback or /token request."""
+
+    __tablename__ = "mcp_oauth_state"
+
+    kind = Column(String, primary_key=True)
+    key = Column(String, primary_key=True)
+    data = Column(JSON, nullable=False)
+    expires_at = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class McpAccessToken(Base):
     __tablename__ = "mcp_access_tokens"
     __table_args__ = (Index("ix_mcp_access_tokens_client_subject", "client_id", "subject"),)

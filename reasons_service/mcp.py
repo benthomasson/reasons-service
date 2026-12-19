@@ -71,12 +71,11 @@ if _provider:
         if not code or not state:
             return HTMLResponse("Missing code or state parameter", status_code=400)
 
-        pending = _provider._pending_auth.pop(state, None)
+        pending = await _provider.pop_pending_auth(state)
         if not pending:
             return HTMLResponse("Invalid or expired state", status_code=400)
 
-        mcp_params = pending["params"]
-        mcp_client_id = pending["client_id"]
+        mcp_params, mcp_client_id = pending
 
         # Exchange Google auth code for tokens
         async with httpx.AsyncClient() as client:
@@ -137,17 +136,19 @@ if _provider:
         from mcp.server.auth.provider import AuthorizationCode, construct_redirect_uri
 
         mcp_code = secrets.token_urlsafe(32)
-        _provider._auth_codes[mcp_code] = AuthorizationCode(
+        # Persisted (not kept in memory) so the /token exchange works on any
+        # worker, not just this one.
+        await _provider.save_authorization_code(AuthorizationCode(
             code=mcp_code,
             scopes=mcp_params.scopes or [],
-            expires_at=time.time() + 600,
+            expires_at=time.time() + _provider.AUTH_CODE_TTL,
             client_id=mcp_client_id,
             code_challenge=mcp_params.code_challenge,
             redirect_uri=mcp_params.redirect_uri,
             redirect_uri_provided_explicitly=mcp_params.redirect_uri_provided_explicitly,
             resource=mcp_params.resource,
             subject=email,
-        )
+        ))
 
         redirect_url = construct_redirect_uri(
             str(mcp_params.redirect_uri),
