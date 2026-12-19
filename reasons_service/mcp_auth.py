@@ -167,6 +167,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=refresh,
                 client_id=client.client_id,
                 scopes=scopes,
+                expires_at=expires_at,
                 subject=authorization_code.subject,
             ))
             await session.commit()
@@ -190,7 +191,11 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     ) -> RefreshToken | None:
         async with async_session() as session:
             row = await session.get(McpRefreshToken, refresh_token)
-            if row and row.client_id == client.client_id:
+            if (
+                row
+                and row.client_id == client.client_id
+                and (row.expires_at is None or row.expires_at > int(time.time()))
+            ):
                 return _refresh_token_from_row(row)
         return None
 
@@ -231,6 +236,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=new_refresh,
                 client_id=client.client_id,
                 scopes=validated_scopes,
+                expires_at=expires_at,
                 subject=refresh_token.subject,
             ))
             await session.commit()
