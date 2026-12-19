@@ -89,5 +89,17 @@ class Settings(BaseModel):
         """Public hub mode — disables login UI and authenticated domain pages."""
         return os.getenv("REASONS_HUB_MODE", os.getenv("EXPERT_HUB_MODE", "false")).lower() in ("true", "1", "yes")
 
+    @property
+    def development_mode(self) -> bool:
+        """Explicit opt-in for the dev fallback (anonymous admin access).
+
+        Without this flag, running with no auth configured fails closed:
+        unauthenticated requests get 401 instead of admin access.
+        """
+        return os.getenv(
+            "REASONS_DEVELOPMENT_MODE",
+            os.getenv("EXPERT_DEVELOPMENT_MODE", os.getenv("DEVELOPMENT_MODE", "false")),
+        ).lower() in ("true", "1", "yes")
+
 
 settings = Settings()

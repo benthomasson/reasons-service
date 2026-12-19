@@ -1,0 +1,5 @@
+[safe]
+	directory = *
+[user]
+	name = worker-bee
+	email = worker-bee@example.com

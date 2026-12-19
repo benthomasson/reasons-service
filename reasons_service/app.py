@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID
@@ -32,6 +33,8 @@ from reasons_service.rms import api as rms_api
 
 
 _mcp_http_app = mcp_server.streamable_http_app()
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -96,6 +99,25 @@ if settings.google_client_id and settings.google_client_secret:
         server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
         client_kwargs={"scope": "openid email profile"},
     )
+
+# Startup auth configuration check — flag the case where no auth method is
+# configured so a deployment can't silently expose the dev fallback.
+if not settings.google_client_id and not settings.api_key:
+    if settings.development_mode:
+        logger.warning(
+            "DEVELOPMENT_MODE is enabled and no auth is configured "
+            "(GOOGLE_CLIENT_ID and REASONS_SERVICE_API_KEY are unset). "
+            "Every request will be authenticated as identity='dev' with FULL "
+            "ADMIN privileges. This is intended for local development only."
+        )
+    else:
+        logger.warning(
+            "No auth is configured (GOOGLE_CLIENT_ID and "
+            "REASONS_SERVICE_API_KEY are unset) and DEVELOPMENT_MODE is not "
+            "enabled. Unauthenticated requests will be rejected with 401. "
+            "Set DEVELOPMENT_MODE=true to explicitly enable the local "
+            "development fallback (anonymous admin access)."
+        )
 
 
 @app.exception_handler(_LoginRedirect)
