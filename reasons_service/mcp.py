@@ -421,23 +421,7 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
-        data = resp.json()
-        if not data.get("items"):
-            gen = await client.post(
-                f"{BASE_URL}/api/domains/{pid}/topics/generate",
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            gen.raise_for_status()
-            resp = await client.get(
-                f"{BASE_URL}/api/domains/{pid}/topics",
-                params=params,
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        return json.dumps(data, indent=2)
+        return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
