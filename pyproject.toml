@@ -31,9 +31,12 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["asyncpg>=0.30", "psycopg[binary]>=3.1", "psycopg-pool>=3.1", "pgvector>=0.3", "langgraph-checkpoint-postgres>=2.0"]
-worker = ["reasonsforge @ git+https://github.com/benthomasson/reasonsforge.git"]
+worker = ["reasonsforge @ git+https://github.com/benthomasson/reasonsforge.git@453e0cac98baf75b1cda72817499c03ba5f83751"]
 ollama = ["langchain-ollama>=0.3"]
 openai = ["openai>=1.0"]
+
+[dependency-groups]
+dev = ["hatchling"]
 
 [project.scripts]
 reasons-service = "reasons_service.app:main"

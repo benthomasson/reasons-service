@@ -12,6 +12,10 @@ def _resolve_git_hash() -> str:
     """Get the git commit hash, trying build-time value first, then runtime."""
     if __git_hash__:
         return __git_hash__
+    import os
+    env_hash = os.getenv("GIT_HASH", "").strip()
+    if env_hash:
+        return env_hash
     import subprocess
     try:
         return subprocess.check_output(
