@@ -68,6 +68,7 @@ class OpenEndedScore:
     citation_quality: int
     citation_max: int = 3
     justifications: dict | None = None
+    judge_scores: dict | None = None
 
     @property
     def total(self) -> int:
@@ -78,7 +79,111 @@ class OpenEndedScore:
         return self.correctness_max + self.completeness_max + self.citation_max
 
 
-JUDGE_PROMPT = """You are evaluating an AI system's answer to a domain question about Ansible Automation Platform 2.6.
+#: Judge models used to score each open-ended response. Multiple models reduce
+#: the single-judge failure mode: scores are averaged, so one miscalibrated or
+#: failing judge cannot by itself determine the result.
+DEFAULT_JUDGE_MODELS = ["sonnet", "opus"]
+
+#: Score-band anchors used to calibrate the judge. Written against a 10-point
+#: scale (the rubric max_score used by eval/open_ended.json).
+SCORE_ANCHORS = """CALIBRATION ANCHORS — apply these bands consistently on every evaluation:
+- CORRECTNESS:
+  {max_score} = every stated fact is accurate and rubric-consistent; no hallucinations.
+  {high} = accurate overall; at most one minor imprecision that does not mislead.
+  {mid} = mostly accurate but contains a clear factual error or an unsupported claim.
+  {low} = several factual errors, or a hallucination that materially misleads.
+  0 = predominantly wrong or fabricated.
+- COMPLETENESS (fraction of the rubric's key facts covered):
+  {max_score} = covers essentially all key facts with correct depth.
+  {high} = covers most key facts; misses one or two secondary ones.
+  {mid} = covers about half of the key facts.
+  {low} = covers few key facts; the answer is largely incomplete.
+  0 = none of the key facts.
+- CITATION_QUALITY:
+  3 = cites specific, verifiable references (entry IDs, belief IDs, document sections) that support the claims.
+  2 = cites references, but some are vague or only partially support the claims.
+  1 = only generic references (e.g. "the documentation") with no specific locator.
+  0 = no references at all, or references that do not match the claims made.
+"""
+
+#: A worked strong example (scored against the 10-point scale).
+FEWSHOT_STRONG = """CALIBRATION EXAMPLE 1 — STRONG ANSWER
+QUESTION: {question}
+Key facts: {key_facts}
+SYSTEM RESPONSE:
+{response}
+Expected scores (do not re-litigate; use as an anchor):
+CORRECTNESS: 10/10 — All stated facts are accurate and consistent with the rubric.
+COMPLETENESS: 9/10 — Covers all key facts; misses the ansible-builder detail.
+CITATION_QUALITY: 3/3 — Cites specific entry and belief IDs that exist and support the claims.
+"""
+
+#: A worked weak example (scored against the 10-point scale).
+FEWSHOT_WEAK = """CALIBRATION EXAMPLE 2 — WEAK ANSWER
+QUESTION: {question}
+Key facts: {key_facts}
+SYSTEM RESPONSE:
+{response}
+Expected scores (do not re-litigate; use as an anchor):
+CORRECTNESS: 4/10 — Repeats one accurate fact but asserts a wrong component and invents a feature.
+COMPLETENESS: 2/10 — Mentions only one of the key facts.
+CITATION_QUALITY: 1/3 — References "the docs" generically with no specific locator.
+"""
+
+#: Ground-truth inputs backing the few-shot examples above. Both are written
+#: against a rubric max_score of 10, so they are only injected when the rubric
+#: uses that scale; otherwise only the score-band anchors calibrate the judge.
+FEWSHOT_EXAMPLES = [
+    {
+        "question": (
+            "What is the platform gateway in AAP 2.6 and what problem does it solve?"
+        ),
+        "key_facts": [
+            "Platform gateway provides a unified web interface for all AAP components",
+            "Single sign-on entry point replacing separate logins for controller, hub, EDA",
+            "Introduced in AAP 2.5",
+            "Handles authentication and routing to component services",
+        ],
+        "response": (
+            "The platform gateway (introduced in AAP 2.5) is the single entry point "
+            "for all AAP components. It provides a unified web interface and single "
+            "sign-on, replacing the separate logins previously needed for automation "
+            "controller, private automation hub, and EDA controller. It handles "
+            "authentication and routes requests to the component services "
+            "(entry: 2b90e1f4c7aa; belief: platform-gateway-unifies-component-access)."
+        ),
+    },
+    {
+        "question": (
+            "What is the platform gateway in AAP 2.6 and what problem does it solve?"
+        ),
+        "key_facts": [
+            "Platform gateway provides a unified web interface for all AAP components",
+            "Single sign-on entry point replacing separate logins for controller, hub, EDA",
+            "Introduced in AAP 2.5",
+            "Handles authentication and routing to component services",
+        ],
+        "response": (
+            "The platform gateway is a monitoring dashboard that ships with AAP. "
+            "It runs playbooks on a schedule and includes a built-in backup engine. "
+            "It was introduced in AAP 2.5. See the docs for details."
+        ),
+    },
+]
+
+CORPUS_SECTION = """SOURCE CORPUS INDEX — entries, beliefs, and sources that may be cited:
+{source_corpus}
+
+When scoring CITATION_QUALITY, verify cited references against this index. A
+reference that does not appear in the index (a fabricated or unverifiable
+citation) must score 0, not the same as a valid one.
+"""
+
+JUDGE_PROMPT = """You are a calibrated evaluator scoring an AI system's answer to a domain question about Ansible Automation Platform 2.6.
+
+Score bands are defined by the calibration anchors and the worked examples below. Apply them exactly and consistently: identical quality must receive identical scores regardless of run order, so that scores remain comparable across runs.
+
+{calibration}
 
 QUESTION: {question}
 
@@ -95,7 +200,7 @@ Score this response on three dimensions. For each, provide a score and one-sente
 
 1. CORRECTNESS (0-{max_score}): Are the stated facts accurate? Any hallucinations?
 2. COMPLETENESS (0-{max_score}): Does it cover the key facts listed in the rubric?
-3. CITATION_QUALITY (0-3): Does it reference specific entries, beliefs, source documents, or documentation sections?
+3. CITATION_QUALITY (0-3): Does it reference specific entries, beliefs, source documents, or documentation sections — and do those references check out?
 
 Format your response EXACTLY as:
 CORRECTNESS: <score>/{max_score} — <justification>
@@ -103,12 +208,51 @@ COMPLETENESS: <score>/{max_score} — <justification>
 CITATION_QUALITY: <score>/3 — <justification>"""
 
 
-async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
-    """Use claude -p as LLM judge for open-ended questions."""
+def build_judge_prompt(
+    question: dict,
+    response: str,
+    max_score: int = 10,
+    source_corpus: list[str] | None = None,
+) -> str:
+    """Build the judge prompt with calibration anchors and few-shot examples."""
     rubric = question["rubric"]
-    max_score = rubric.get("max_score", 10)
 
-    prompt = JUDGE_PROMPT.format(
+    calibration_parts = [
+        SCORE_ANCHORS.format(
+            max_score=max_score,
+            high=round(max_score * 0.9),
+            mid=round(max_score * 0.5),
+            low=round(max_score * 0.2),
+        )
+    ]
+    # The worked examples are scored on the 10-point scale; only inject them
+    # when the rubric uses the same scale so they remain valid anchors.
+    if max_score == 10:
+        strong = FEWSHOT_EXAMPLES[0]
+        weak = FEWSHOT_EXAMPLES[1]
+        calibration_parts.append(
+            FEWSHOT_STRONG.format(
+                question=strong["question"],
+                key_facts=json.dumps(strong["key_facts"]),
+                response=strong["response"],
+            )
+        )
+        calibration_parts.append(
+            FEWSHOT_WEAK.format(
+                question=weak["question"],
+                key_facts=json.dumps(weak["key_facts"]),
+                response=weak["response"],
+            )
+        )
+    calibration = "\n".join(calibration_parts)
+
+    if source_corpus:
+        calibration += "\n" + CORPUS_SECTION.format(
+            source_corpus="\n".join(f"- {s}" for s in source_corpus)
+        )
+
+    return JUDGE_PROMPT.format(
+        calibration=calibration,
         question=question["text"],
         correctness=rubric.get("correctness", ""),
         completeness=rubric.get("completeness", ""),
@@ -117,17 +261,9 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
         response=response,
     )
 
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
-    proc = await asyncio.create_subprocess_exec(
-        "claude", "-p", prompt,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-    judge_text = stdout.decode()
 
-    # Parse scores
+def parse_judge_output(judge_text: str, max_score: int = 10) -> tuple[int, int, int, dict]:
+    """Parse the judge's formatted output into (correctness, completeness, citation, justifications)."""
     justifications = {}
 
     def parse_dim(name: str, max_val: int) -> int:
@@ -144,6 +280,121 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
     completeness = parse_dim("COMPLETENESS", max_score)
     citation = parse_dim("CITATION_QUALITY", 3)
 
+    return correctness, completeness, citation, justifications
+
+
+def average_judge_scores(judge_scores: list[dict], max_score: int = 10) -> tuple[int, int, int]:
+    """Average dimension scores across multiple judges.
+
+    judge_scores is a list of {"correctness", "completeness", "citation_quality"}
+    dicts, one per judge. Raises ValueError when the list is empty.
+    """
+    if not judge_scores:
+        raise ValueError("no judge scores to average")
+
+    def avg(dim: str, max_val: int) -> int:
+        return min(round(sum(j[dim] for j in judge_scores) / len(judge_scores)), max_val)
+
+    return (
+        avg("correctness", max_score),
+        avg("completeness", max_score),
+        avg("citation_quality", 3),
+    )
+
+
+CITATION_TAG_RE = re.compile(
+    r"\[(?:entry|belief|source|document|doc)\s*[:#]?\s*([^\]]+)\]", re.IGNORECASE
+)
+
+
+def verify_citations(response: str, source_corpus: list[str]) -> list[str]:
+    """Return citation tags from the response that are not found in the corpus."""
+    corpus_blob = "\n".join(source_corpus)
+    unverifiable = []
+    for m in CITATION_TAG_RE.finditer(response):
+        tag = m.group(1).strip()
+        if tag and tag.lower() not in corpus_blob.lower():
+            unverifiable.append(tag)
+    return unverifiable
+
+
+async def _run_judge(prompt: str, judge_model: str) -> str:
+    """Run one judge model via `claude -p` and return its raw output."""
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    proc = await asyncio.create_subprocess_exec(
+        "claude", "-p", "--model", judge_model, prompt,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+    return stdout.decode()
+
+
+async def judge_open_ended(
+    question: dict,
+    response: str,
+    judge_models: list[str] | None = None,
+    source_corpus: list[str] | None = None,
+) -> OpenEndedScore:
+    """Score an open-ended answer with multiple LLM judges and average their scores.
+
+    judge_models defaults to DEFAULT_JUDGE_MODELS. Passing a single-element
+    list keeps the historical single-judge behavior. source_corpus, when
+    provided, is given to the judges so citation quality can be verified
+    against the actual knowledge base.
+    """
+    if judge_models is None:
+        judge_models = DEFAULT_JUDGE_MODELS
+
+    rubric = question["rubric"]
+    max_score = rubric.get("max_score", 10)
+
+    prompt = build_judge_prompt(question, response, max_score=max_score, source_corpus=source_corpus)
+
+    # Run every judge; a single judge failing must not zero out the score.
+    errors = []
+    per_judge = {}
+    justifications = {}
+    for judge_model in judge_models:
+        try:
+            judge_text = await _run_judge(prompt, judge_model)
+        except Exception as e:  # noqa: BLE001 — one judge failure must not sink the run
+            errors.append(f"{judge_model}: {e}")
+            continue
+        correctness, completeness, citation, just = parse_judge_output(judge_text, max_score)
+        per_judge[judge_model] = {
+            "correctness": correctness,
+            "completeness": completeness,
+            "citation_quality": citation,
+        }
+        justifications[judge_model] = just
+
+    if not per_judge:
+        raise RuntimeError(f"all judges failed: {'; '.join(errors) or 'no judges configured'}")
+
+    correctness, completeness, citation = average_judge_scores(
+        list(per_judge.values()), max_score
+    )
+
+    # Merge justifications across judges, keeping the first justification seen
+    # per dimension and prefixing it with the judge that produced it.
+    merged = {}
+    for judge_model, just in justifications.items():
+        for dim, text in just.items():
+            merged.setdefault(dim, f"[{judge_model}] {text}")
+
+    # Deterministic citation verification: when a corpus is provided, a
+    # fabricated citation must not score like a valid one even if a judge
+    # model ignores the prompt instruction to check the index.
+    if source_corpus:
+        tags = [t.strip() for t in CITATION_TAG_RE.findall(response)]
+        unverifiable = verify_citations(response, source_corpus)
+        if tags and len(unverifiable) == len(tags):
+            citation = 0
+        elif unverifiable:
+            citation = min(citation, 1)
+
     return OpenEndedScore(
         question_id=question["id"],
         correctness=correctness,
@@ -151,5 +402,6 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
         completeness=completeness,
         completeness_max=max_score,
         citation_quality=citation,
-        justifications=justifications,
+        justifications=merged,
+        judge_scores=per_judge,
     )
