@@ -3,109 +3,35 @@
 
 For beliefs, use scripts/upload_reasons_db.sh which does bulk upsert (much faster).
 
+Slug generation and frontmatter parsing come from scripts/import_common.py so
+this script and scripts/import_meta_expert.py produce identical identities for
+the same file.
+
 Usage:
     python scripts/import_expert.py ~/git/aap-expert --name aap-expert --domain "Ansible Automation Platform 2.6"
     python scripts/import_expert.py ~/git/code-expert --name code-expert --domain "Code Analysis"
 """
 
 import argparse
-import hashlib
 import os
-import re
 import sys
 from pathlib import Path
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from import_common import find_entries, find_sources, warn_missing_dir
+
 DEFAULT_BASE_URL = "http://localhost:8000"
 
 
-
-def find_sources(sources_dir: Path) -> list[dict]:
-    """Find all source markdown files and parse them."""
-    sources = []
-
-    for md_file in sorted(sources_dir.rglob("*.md")):
-        content = md_file.read_text()
-        slug = md_file.stem
-
-        # Extract URL from YAML frontmatter
-        url = None
-        fm_match = re.match(r"^---\n(.*?)\n---\n", content, re.DOTALL)
-        if fm_match:
-            for line in fm_match.group(1).split("\n"):
-                if line.startswith("source:"):
-                    url = line.replace("source:", "").strip()
-
-        # Count words (excluding frontmatter)
-        body = content
-        if fm_match:
-            body = content[fm_match.end():]
-        word_count = len(body.split())
-
-        sources.append({
-            "slug": slug,
-            "url": url,
-            "content": content,
-            "word_count": word_count,
-        })
-
-    return sources
-
-
-def find_entries(entries_dir: Path) -> list[dict]:
-    """Find all entry markdown files and parse them."""
-    entries = []
-
-    for md_file in sorted(entries_dir.rglob("*.md")):
-        content = md_file.read_text()
-        rel_path = md_file.relative_to(entries_dir)
-
-        # Extract title from first heading
-        title_match = re.search(r"^#+ (.+)$", content, re.MULTILINE)
-        title = title_match.group(1) if title_match else md_file.stem.replace("-", " ").title()
-
-        # Use filename stem as topic
-        topic = md_file.stem
-
-        # Generate deterministic ID
-        h = hashlib.sha256(f"{topic}:{content[:200]}".encode()).hexdigest()[:12]
-
-        entries.append({
-            "id": h,
-            "topic": topic,
-            "title": title,
-            "content": content,
-            "path": str(rel_path),
-        })
-
-    return entries
-
-
 def find_summaries(summaries_dir: Path) -> list[dict]:
-    """Find all summary markdown files and parse them."""
-    summaries = []
+    """Find all summary markdown files and parse them.
 
-    for md_file in sorted(summaries_dir.rglob("*.md")):
-        content = md_file.read_text()
-        rel_path = md_file.relative_to(summaries_dir)
-
-        title_match = re.search(r"^#+ (.+)$", content, re.MULTILINE)
-        title = title_match.group(1) if title_match else md_file.stem.replace("-", " ").title()
-
-        topic = md_file.stem
-
-        h = hashlib.sha256(f"{topic}:{content[:200]}".encode()).hexdigest()[:12]
-
-        summaries.append({
-            "id": h,
-            "topic": topic,
-            "title": title,
-            "content": content,
-            "path": str(rel_path),
-        })
-
-    return summaries
+    Summaries share the entry format (id/topic/title/content/path), so they
+    reuse the shared parser.
+    """
+    return find_entries(summaries_dir)
 
 
 def main():
@@ -148,7 +74,7 @@ def main():
 
     # 2. Import sources
     sources_dir = repo / "sources"
-    if sources_dir.is_dir():
+    if warn_missing_dir(sources_dir, "sources"):
         sources = find_sources(sources_dir)
         print(f"\nImporting {len(sources)} sources...")
 
@@ -162,12 +88,10 @@ def main():
             print(f"  Imported: {result.get('imported', 0)}, Skipped: {result.get('skipped', 0)}")
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
-    else:
-        print(f"No sources directory at {sources_dir}")
 
     # 3. Import entries
     entries_dir = repo / "entries"
-    if entries_dir.is_dir():
+    if warn_missing_dir(entries_dir, "entries"):
         entries = find_entries(entries_dir)
         print(f"\nImporting {len(entries)} entries...")
 
@@ -181,12 +105,10 @@ def main():
             print(f"  Imported: {result.get('imported', 0)}, Skipped: {result.get('skipped', 0)}")
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
-    else:
-        print(f"No entries directory at {entries_dir}")
 
     # 4. Import summaries
     summaries_dir = repo / "summaries"
-    if summaries_dir.is_dir():
+    if warn_missing_dir(summaries_dir, "summaries"):
         summaries = find_summaries(summaries_dir)
         print(f"\nImporting {len(summaries)} summaries...")
 
@@ -200,8 +122,6 @@ def main():
             print(f"  Imported: {result.get('imported', 0)}, Skipped: {result.get('skipped', 0)}, Linked: {result.get('linked', 0)}")
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
-    else:
-        print(f"No summaries directory at {summaries_dir}")
 
     # Summary
     resp = client.get(f"/api/domains/{domain_id}")

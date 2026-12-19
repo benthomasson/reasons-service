@@ -902,7 +902,18 @@ async def import_sources(
     imported = 0
     updated = 0
     unchanged = 0
+    duplicates = 0
     user = request.state.user
+
+    # Deduplication index: exact content -> slug. The same file can reach
+    # the service through different import paths that generate different
+    # slug formats (cluster-prefixed vs. bare); identical content means it
+    # is the same source, so it must resolve to one identity instead of
+    # creating a duplicate row.
+    content_result = await session.execute(
+        select(Source.slug, Source.content).where(Source.domain_id == domain_id)
+    )
+    content_index = {row.content: row.slug for row in content_result.all()}
 
     for s in data.sources:
         existing = await session.execute(
@@ -934,6 +945,12 @@ async def import_sources(
                     text=c["text"],
                 ))
             updated += 1
+            content_index[s.content] = s.slug
+            continue
+        if s.content in content_index and content_index[s.content] != s.slug:
+            # Same content already stored under another slug: skip rather
+            # than create a duplicate identity for one source.
+            duplicates += 1
             continue
         source = Source(
             domain_id=domain_id,
@@ -960,6 +977,7 @@ async def import_sources(
                 text=c["text"],
             ))
         imported += 1
+        content_index[s.content] = s.slug
 
     await session.commit()
     fire_audit(audit_log(
@@ -967,9 +985,9 @@ async def import_sources(
         action="import.sources",
         resource_type="import",
         domain_id=domain_id,
-        metadata={"imported": imported, "updated": updated, "unchanged": unchanged},
+        metadata={"imported": imported, "updated": updated, "unchanged": unchanged, "duplicates": duplicates},
     ))
-    return {"imported": imported, "updated": updated, "unchanged": unchanged}
+    return {"imported": imported, "updated": updated, "unchanged": unchanged, "duplicates": duplicates}
 
 
 @router.post("/import/entries", dependencies=[Depends(require_action(Action.EDIT_BELIEFS))])
@@ -1107,6 +1125,18 @@ async def import_summaries(
     return {"imported": imported, "updated": updated, "unchanged": unchanged, "linked": linked}
 
 
+def _normalize_claim_text(text: str) -> str:
+    """Normalize claim text for identity comparison.
+
+    Two claims that differ only in whitespace or casing are the same
+    knowledge. Without this normalization the import pipeline could create
+    a second node ID (a phantom belief) for content already in the network,
+    and the two identities could then carry conflicting truth values that
+    no justification links together.
+    """
+    return " ".join(text.split()).strip().lower()
+
+
 @router.post("/import/beliefs", dependencies=[Depends(require_action(Action.EDIT_BELIEFS))])
 async def import_beliefs(
     domain_id: UUID,
@@ -1119,9 +1149,18 @@ async def import_beliefs(
         imported = 0
         updated = 0
         unchanged = 0
+        duplicates = 0
 
         existing_status = rms_api.get_status(domain_id)
         existing_map = {n["id"]: n for n in existing_status["nodes"]}
+
+        # Deduplication index: normalized claim text -> existing node id.
+        # Detects the same knowledge arriving under a different node ID so
+        # it is merged into the existing identity instead of creating a
+        # phantom duplicate with an independent truth value.
+        text_index: dict[str, str] = {}
+        for n in existing_status["nodes"]:
+            text_index.setdefault(_normalize_claim_text(n.get("text", "")), n["id"])
 
         for c in data.claims:
             if c.id in existing_map:
@@ -1136,6 +1175,21 @@ async def import_beliefs(
                 elif c.status == "IN" and current_status == "OUT":
                     rms_api.assert_node(domain_id, c.id)
                 updated += 1
+                text_index[_normalize_claim_text(c.text)] = c.id
+                continue
+
+            # Same knowledge under a different node ID: fold it into the
+            # existing node rather than adding a phantom duplicate.
+            duplicate_id = text_index.get(_normalize_claim_text(c.text))
+            if duplicate_id is not None and duplicate_id != c.id:
+                duplicates += 1
+                old = existing_map.get(duplicate_id)
+                current_status = old.get("truth_value", old.get("status")) if old else None
+                rms_api.update_node(domain_id, duplicate_id, text=c.text, source=c.source or "")
+                if c.status == "OUT" and current_status != "OUT":
+                    rms_api.retract_node(domain_id, duplicate_id)
+                elif c.status == "IN" and current_status == "OUT":
+                    rms_api.assert_node(domain_id, duplicate_id)
                 continue
 
             rms_api.add_node(
@@ -1149,8 +1203,9 @@ async def import_beliefs(
                 rms_api.retract_node(domain_id, c.id)
 
             imported += 1
+            text_index.setdefault(_normalize_claim_text(c.text), c.id)
 
-        return {"imported": imported, "updated": updated, "unchanged": unchanged}
+        return {"imported": imported, "updated": updated, "unchanged": unchanged, "duplicates": duplicates}
 
     result = await asyncio.to_thread(_do_import)
     fire_audit(audit_log(
