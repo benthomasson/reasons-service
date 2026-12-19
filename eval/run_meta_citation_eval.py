@@ -3,12 +3,13 @@
 Measures whether the meta-expert's final synthesized answer preserves citations
 (belief IDs, entry IDs, source references) from the domain experts' answers.
 
-Limitation: The SSE stream truncates tool_result summaries to 200 chars, so we
-cannot directly compare expert-level citations vs final-answer citations. Instead
-we measure:
+The driver reads the full `tool_result` payload when the stream provides it and
+falls back to the 200-char `summary` field only when no full result is emitted.
+When full results are available we can directly compare:
   1. Citation presence: does the final answer contain any traceable references?
   2. Citation density: how many citations per answer?
-  3. Fabrication: are cited IDs real or hallucinated? (requires DB access)
+  3. Preservation: which expert-level citations survive into the final answer?
+  4. Fabrication: are cited IDs real or hallucinated? (requires DB access)
 """
 
 import argparse
@@ -75,7 +76,7 @@ async def run_citation_eval(
             questions_with_citations += 1
         total_final_citations += len(final_cites)
 
-        # Expert answer citations (from truncated tool_result summaries)
+        # Expert answer citations (from tool_result text)
         if expert_cites:
             questions_with_expert_answer_citations += 1
             total_expert_citations += len(expert_cites)
@@ -139,11 +140,11 @@ async def run_citation_eval(
     print(f"Total citations in final answers:  {total_final_citations}", file=sys.stderr)
     print(f"Avg citations per answer:          {summary['avg_citations_per_answer']}", file=sys.stderr)
     if total_expert_citations:
-        print(f"Expert citations captured:         {total_expert_citations} (from truncated summaries)", file=sys.stderr)
+        print(f"Expert citations captured:         {total_expert_citations}", file=sys.stderr)
         print(f"Citations preserved:               {total_preserved}/{total_expert_citations} ({overall_preservation:.0%})", file=sys.stderr)
     else:
-        print(f"Expert citations captured:         0 (tool_result summaries too short)", file=sys.stderr)
-        print(f"NOTE: Preservation rate cannot be measured — expert answers are truncated to 200 chars in SSE stream", file=sys.stderr)
+        print(f"Expert citations captured:         0", file=sys.stderr)
+        print(f"NOTE: Preservation rate cannot be measured — no expert answer text was observed in tool_result events", file=sys.stderr)
 
     return {
         "metadata": {
@@ -151,9 +152,9 @@ async def run_citation_eval(
             "question_count": n,
             "model": model,
             "base_url": base_url,
-            "note": "Expert answer citations are from 200-char truncated tool_result SSE summaries. "
-                    "Full preservation measurement requires expanding tool_result summaries or "
-                    "capturing expert answers server-side.",
+            "note": "Expert answer citations are extracted from the full tool_result payload "
+                    "when the stream provides one, falling back to the 200-char `summary` "
+                    "field otherwise.",
         },
         "summary": summary,
         "results": results,
