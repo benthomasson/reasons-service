@@ -643,6 +643,10 @@ async def review_proposal(
             detail=f"Mutation failed (proposal remains pending for retry): {e}",
         )
 
+    # Belief state changed — invalidate cached public content.
+    from reasons_service import cache as cache_mod
+    cache_mod.fire_purge(domain_id)
+
     proposal.status = "approved"
     proposal.review_notes = data.review_notes
     proposal.reviewed_by = user.identity
@@ -1153,6 +1157,9 @@ async def import_beliefs(
         return {"imported": imported, "updated": updated, "unchanged": unchanged}
 
     result = await asyncio.to_thread(_do_import)
+    # Beliefs changed — invalidate cached public content.
+    from reasons_service import cache as cache_mod
+    cache_mod.fire_purge(domain_id)
     fire_audit(audit_log(
         actor=request.state.user.identity,
         action="import.beliefs",
@@ -1619,6 +1626,9 @@ async def set_belief_tags(
         result = await asyncio.to_thread(rms_api.set_access_tags, domain_id, node_id, tags)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Belief not found: {node_id}")
+    # Belief visibility may have changed — invalidate cached public content.
+    from reasons_service import cache as cache_mod
+    cache_mod.fire_purge(domain_id)
     fire_audit(audit_log(
         actor=user.identity,
         action="belief.set_tags",

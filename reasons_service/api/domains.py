@@ -326,6 +326,10 @@ async def upsert_reasons(
             rms_api.upsert_network, domain_id, network
         )
 
+        # Beliefs changed — invalidate cached public content.
+        from reasons_service import cache as cache_mod
+        cache_mod.fire_purge(domain_id)
+
         fire_audit(audit_log(
             actor=request.state.user.identity,
             action="import.upsert_reasons",
@@ -383,6 +387,10 @@ async def import_reasons(
         result = await asyncio.to_thread(
             rms_api.import_network, domain_obj.id, network
         )
+
+        # Beliefs changed — invalidate cached public content.
+        from reasons_service import cache as cache_mod
+        cache_mod.fire_purge(domain_obj.id)
 
         logger.info("import-reasons: complete — %d beliefs, %d nogoods imported into '%s'",
                      result["node_count"], result["nogood_count"], name)
