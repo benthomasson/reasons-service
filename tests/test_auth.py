@@ -1,5 +1,6 @@
 """Tests for authentication and RBAC."""
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from starlette.middleware.sessions import SessionMiddleware
 
 from reasons_service.auth import verify_auth, verify_auth_or_public, verify_auth_web, _LoginRedirect
+from reasons_service.config import Settings
 from reasons_service.rbac import Action, Role, UserInfo, has_permission, require_action
 
 
@@ -50,16 +52,17 @@ def client(app):
     return TestClient(app)
 
 
-# --- Dev mode (no GOOGLE_CLIENT_ID) ---
+# --- Dev mode (no GOOGLE_CLIENT_ID + explicit DEVELOPMENT_MODE opt-in) ---
 
 
 class TestDevMode:
-    """When GOOGLE_CLIENT_ID is unset, anonymous access is allowed."""
+    """When GOOGLE_CLIENT_ID is unset and DEVELOPMENT_MODE is enabled, anonymous access is allowed."""
 
     def test_anonymous_access_allowed(self, client):
         with patch("reasons_service.auth.settings") as mock_settings:
             mock_settings.google_client_id = ""
             mock_settings.api_key = ""
+            mock_settings.development_mode = True
             resp = client.get("/protected")
         assert resp.status_code == 200
         body = resp.json()
@@ -70,8 +73,36 @@ class TestDevMode:
         with patch("reasons_service.auth.settings") as mock_settings:
             mock_settings.google_client_id = ""
             mock_settings.api_key = ""
+            mock_settings.development_mode = True
             resp = client.get("/protected")
         assert resp.json()["role"] == "admin"
+
+    def test_dev_fallback_requires_explicit_opt_in(self, client):
+        """Without DEVELOPMENT_MODE, unconfigured auth must fail closed (401)."""
+        with patch("reasons_service.auth.settings") as mock_settings:
+            mock_settings.google_client_id = ""
+            mock_settings.api_key = ""
+            mock_settings.development_mode = False
+            resp = client.get("/protected")
+        assert resp.status_code == 401
+        assert resp.json()["detail"] == "Not authenticated"
+
+    def test_dev_fallback_disabled_by_default(self):
+        """DEVELOPMENT_MODE defaults to off — the dev fallback is not inferred
+        from missing credentials alone."""
+        with patch.dict(os.environ, {}, clear=False):
+            for var in ("DEVELOPMENT_MODE", "EXPERT_DEVELOPMENT_MODE", "REASONS_DEVELOPMENT_MODE"):
+                os.environ.pop(var, None)
+            assert Settings().development_mode is False
+
+    def test_dev_fallback_ignored_when_oauth_configured(self, client):
+        """DEVELOPMENT_MODE does not bypass auth when OAuth is configured."""
+        with patch("reasons_service.auth.settings") as mock_settings:
+            mock_settings.google_client_id = "set"
+            mock_settings.api_key = ""
+            mock_settings.development_mode = True
+            resp = client.get("/protected")
+        assert resp.status_code == 401
 
 
 # --- Bearer token ---
@@ -417,3 +448,114 @@ class TestPublicProjectAccess:
         body = resp.json()
         assert body["identity"] == "api"
         assert body["role"] == "admin"
+
+
+# --- Startup warning when auth is unconfigured ---
+
+
+class TestStartupAuthWarning:
+    """app.py warns at startup when no auth method is configured."""
+
+    def _run_import(self, env):
+        """Import reasons_service.app in a subprocess with the given env.
+
+        The subprocess has no logging handlers configured, so Python's
+        lastResort handler prints WARNING+ records to stderr — letting us
+        assert on the startup warning text.
+        """
+        import subprocess
+        import sys
+        env = {**os.environ, **env}
+        env.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
+        env.setdefault("DATABASE_URL_SYNC", "sqlite://")
+        code = "import reasons_service.app"
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, env=env, timeout=60, check=False,
+        )
+
+    @staticmethod
+    def _normalized(text):
+        """Collapse all whitespace so word-wrapped log output can be matched."""
+        return " ".join(text.split())
+
+    def test_warns_when_unconfigured_and_development_mode_off(self):
+        result = self._run_import({
+            "GOOGLE_CLIENT_ID": "",
+            "REASONS_SERVICE_API_KEY": "",
+            "DEVELOPMENT_MODE": "false",
+        })
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        stderr = self._normalized(result.stderr)
+        assert "No auth is configured" in stderr
+        assert "rejected with 401" in stderr
+
+    def test_warns_when_development_mode_enabled(self):
+        result = self._run_import({
+            "GOOGLE_CLIENT_ID": "",
+            "REASONS_SERVICE_API_KEY": "",
+            "DEVELOPMENT_MODE": "true",
+        })
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        stderr = self._normalized(result.stderr)
+        assert "DEVELOPMENT_MODE is enabled" in stderr
+        assert "FULL ADMIN privileges" in stderr
+
+    def test_no_warning_when_oauth_configured(self):
+        result = self._run_import({
+            "GOOGLE_CLIENT_ID": "some-client-id",
+            "GOOGLE_CLIENT_SECRET": "some-secret",
+            "REASONS_SERVICE_API_KEY": "",
+        })
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        stderr = self._normalized(result.stderr)
+        assert "No auth is configured" not in stderr
+        assert "DEVELOPMENT_MODE is enabled" not in stderr
+
+    def test_no_dev_fallback_when_development_mode_unset(self, client):
+        """End-to-end: with no auth configured and DEVELOPMENT_MODE unset,
+        protected routes reject unauthenticated requests (fail closed)."""
+        with patch("reasons_service.auth.settings") as mock_settings:
+            mock_settings.google_client_id = ""
+            mock_settings.api_key = ""
+            mock_settings.development_mode = False
+            resp = client.get("/protected")
+        assert resp.status_code == 401
+
+
+# --- DEVELOPMENT_MODE setting ---
+
+
+class TestDevelopmentModeSetting:
+    """Settings.development_mode parses the DEVELOPMENT_MODE env var."""
+
+    def test_default_is_false(self):
+        with patch.dict(os.environ, {}, clear=False):
+            for var in ("DEVELOPMENT_MODE", "EXPERT_DEVELOPMENT_MODE", "REASONS_DEVELOPMENT_MODE"):
+                os.environ.pop(var, None)
+            assert Settings().development_mode is False
+
+    @pytest.mark.parametrize("value", ["true", "True", "TRUE", "1", "yes"])
+    def test_truthy_values(self, value):
+        with patch.dict(os.environ, {"DEVELOPMENT_MODE": value}):
+            assert Settings().development_mode is True
+
+    @pytest.mark.parametrize("value", ["false", "False", "FALSE", "0", "no", ""])
+    def test_falsy_values(self, value):
+        with patch.dict(os.environ, {"DEVELOPMENT_MODE": value}):
+            assert Settings().development_mode is False
+
+    def test_reasons_prefix_takes_precedence(self):
+        with patch.dict(os.environ, {
+            "REASONS_DEVELOPMENT_MODE": "true",
+            "EXPERT_DEVELOPMENT_MODE": "false",
+            "DEVELOPMENT_MODE": "false",
+        }):
+            assert Settings().development_mode is True
+
+    def test_expert_prefix_falls_back(self):
+        with patch.dict(os.environ, {
+            "EXPERT_DEVELOPMENT_MODE": "true",
+            "DEVELOPMENT_MODE": "false",
+        }):
+            assert Settings().development_mode is True

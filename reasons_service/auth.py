@@ -403,8 +403,9 @@ async def verify_auth(
         request.state.user = user
         return user
 
-    # 5. Dev mode — no OAuth configured, allow anonymous access
-    if not settings.google_client_id:
+    # 5. Dev mode — explicit opt-in (DEVELOPMENT_MODE=true) and no OAuth
+    #    configured, allow anonymous admin access for local development.
+    if not settings.google_client_id and settings.development_mode:
         user = UserInfo(identity="dev", role=Role.ADMIN, display_name="Developer")
         request.state.user = user
         return user
