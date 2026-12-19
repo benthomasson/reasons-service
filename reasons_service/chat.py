@@ -316,6 +316,9 @@ async def _chat_stream(req: ChatRequest, user: UserInfo, conversation_id: UUID |
                 except Exception as e:
                     logger.exception("Tool execution thread failed: %s", e)
                     result = json.dumps({"error": f"Tool failed: {type(e).__name__}"})
+                # Full, untruncated tool result — the eval harness measures
+                # routing and citation fidelity from these frames.
+                yield f"data: {json.dumps({'type': 'tool_result', 'name': fn_name, 'result': result})}\n\n"
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,

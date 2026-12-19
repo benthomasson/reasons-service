@@ -95,8 +95,11 @@ class MetaExpertDriver:
                                     experts_consulted.append(expert)
 
                         elif current_event == "tool_result":
+                            # Prefer the full result when the stream provides it;
+                            # `summary` is a truncated (200-char) fallback.
                             tool_results.append({
                                 "name": data.get("name", "unknown"),
+                                "result": data.get("result") or data.get("content") or data.get("summary", ""),
                                 "summary": data.get("summary", ""),
                             })
 
@@ -119,8 +122,13 @@ class MetaExpertDriver:
         # Extract citations from the final answer
         final_citations = extract_citations(answer_text)
 
-        # Extract citations from expert answers (tool_result summaries)
-        expert_text = " ".join(tr["summary"] for tr in tool_results if tr["name"] == "ask_expert")
+        # Extract citations from expert answers (tool_result text)
+        # Uses the full result when available; falls back to the truncated summary.
+        expert_text = " ".join(
+            (tr.get("result") or tr["summary"])
+            for tr in tool_results
+            if tr["name"] == "ask_expert"
+        )
         expert_answer_cites = extract_citations(expert_text)
 
         return MetaResponse(

@@ -17,6 +17,7 @@ class DriverResponse:
     latency_seconds: float = 0.0
     cost_usd: float | None = None
     num_turns: int | None = None
+    tool_results: list[dict] = field(default_factory=list)
 
 
 class ClaudeCodeDriver:
@@ -114,6 +115,7 @@ class ExpertServiceDriver:
 
         tokens = []
         tool_calls = []
+        tool_results = []
         current_event = None
 
         t0 = time.monotonic()
@@ -140,15 +142,30 @@ class ExpertServiceDriver:
                                 "args": data.get("args", {}),
                             })
                         elif current_event == "tool_result":
-                            pass  # Captured in tool_calls already
+                            tool_results.append({
+                                "name": data.get("name", "unknown"),
+                                "result": data.get("result", data.get("summary", "")),
+                            })
                         elif current_event == "done":
                             break
                         elif data.get("type") == "token":
                             tokens.append(data.get("content", ""))
+                        elif data.get("type") == "tool_call":
+                            tool_calls.append({
+                                "name": data.get("name", "unknown"),
+                                "args": data.get("args", {}),
+                            })
+                        elif data.get("type") == "tool_result":
+                            # Full, untruncated result — no summary fallback needed.
+                            tool_results.append({
+                                "name": data.get("name", "unknown"),
+                                "result": data.get("result", data.get("summary", "")),
+                            })
 
         elapsed = time.monotonic() - t0
         return DriverResponse(
             text="".join(tokens),
             tool_calls=tool_calls,
             latency_seconds=elapsed,
+            tool_results=tool_results,
         )
