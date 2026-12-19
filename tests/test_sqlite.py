@@ -1,5 +1,6 @@
 """Tests for SQLite backend — count helpers, init_db, connection pragmas."""
 
+import logging
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -153,6 +154,63 @@ class TestCountNogoods:
 
 
 # --- init_db ---
+
+
+class TestWarnDegradedCapabilities:
+    @patch("reasons_service.db.connection.settings")
+    def test_warns_on_sqlite(self, mock_settings, caplog):
+        mock_settings.db_backend = "sqlite"
+        from reasons_service.db.connection import warn_degraded_capabilities
+
+        with caplog.at_level(logging.WARNING, logger="reasons_service.db.connection"):
+            warn_degraded_capabilities()
+
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert record.levelno == logging.WARNING
+        message = record.getMessage()
+        assert "SQLite" in message
+        # Every degraded capability must be named in the warning
+        assert "embeddings" in message
+        assert "IDF re-ranking" in message
+        assert "vector" in message or "semantic" in message
+        assert "ts_rank_cd" in message
+
+    @patch("reasons_service.db.connection.settings")
+    def test_no_warning_on_postgresql(self, mock_settings, caplog):
+        mock_settings.db_backend = "postgresql"
+        from reasons_service.db.connection import warn_degraded_capabilities
+
+        with caplog.at_level(logging.WARNING, logger="reasons_service.db.connection"):
+            warn_degraded_capabilities()
+
+        assert caplog.records == []
+
+    @patch("reasons_service.db.connection._is_sqlite", True)
+    @patch("reasons_service.db.connection.settings")
+    @patch("reasons_service.db.connection.get_sync_engine")
+    def test_init_db_warns_on_sqlite(self, mock_engine, mock_settings, tmp_path, caplog):
+        from reasons_service.db.connection import init_db
+        mock_settings.data_dir = tmp_path / "data"
+        mock_settings.db_backend = "sqlite"
+        mock_engine_obj = MagicMock()
+        mock_engine.return_value = mock_engine_obj
+
+        with caplog.at_level(logging.WARNING, logger="reasons_service.db.connection"):
+            with patch("reasons_service.db.models.Base"):
+                init_db()
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "degraded" in warnings[0].getMessage()
+
+    @patch("reasons_service.db.connection._is_sqlite", False)
+    def test_init_db_no_warning_for_postgresql(self, caplog):
+        from reasons_service.db.connection import init_db
+        # init_db is a no-op for PostgreSQL — no warning should be logged
+        with caplog.at_level(logging.WARNING, logger="reasons_service.db.connection"):
+            init_db()
+        assert caplog.records == []
 
 
 class TestInitDb:

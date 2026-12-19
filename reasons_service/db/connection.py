@@ -1,10 +1,14 @@
 """Database connection management — supports PostgreSQL and SQLite."""
 
+import logging
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session as SyncSession
 
 from reasons_service.config import settings
+
+logger = logging.getLogger(__name__)
 
 _is_sqlite = settings.db_backend == "sqlite"
 
@@ -66,6 +70,29 @@ async def get_session():
         yield session
 
 
+def warn_degraded_capabilities():
+    """Log a warning when running on a backend with degraded capabilities.
+
+    SQLite dev mode silently drops several PostgreSQL-only features. Search
+    results produced locally will differ from production PostgreSQL, so make
+    the degradation visible at startup instead of failing silently.
+    """
+    if settings.db_backend != "sqlite":
+        return
+    degradations = [
+        "embeddings are skipped entirely (no pgvector table)",
+        "IDF re-ranking of search results is disabled",
+        "semantic/vector search is unavailable",
+        "text ranking falls back to FTS5 rank / LIKE instead of ts_rank_cd",
+    ]
+    logger.warning(
+        "SQLite backend detected — search capabilities are degraded compared "
+        "to production PostgreSQL. Search results will differ between local "
+        "and production environments. Degraded capabilities: %s.",
+        "; ".join(degradations),
+    )
+
+
 def init_db():
     """Create all tables from SQLAlchemy metadata (SQLite only).
 
@@ -73,6 +100,8 @@ def init_db():
     """
     if not _is_sqlite:
         return
+    # Surface degraded SQLite capabilities before any setup work runs
+    warn_degraded_capabilities()
     # Ensure the data directory exists
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     from reasons_service.db.models import Base
