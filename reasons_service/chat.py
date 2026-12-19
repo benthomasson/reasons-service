@@ -117,7 +117,9 @@ def _execute_tool(tool_name: str, args: dict, domain_ids: list[UUID], visible_to
             all_belief_ctx = []
             all_chunk_ctx = []
             for did in domain_ids:
-                belief_ctx, _ = quick_belief_search(did, args["query"], 20)
+                belief_ctx, _ = quick_belief_search(
+                    did, args["query"], 20, visible_to=visible_to
+                )
                 chunk_ctx, _ = search_source_chunks(did, args["query"], 10)
                 if belief_ctx:
                     all_belief_ctx.append(belief_ctx)

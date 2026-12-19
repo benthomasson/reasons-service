@@ -1,6 +1,7 @@
 """Tests for the FTS abstraction layer (reasons_service.db.search)."""
 
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 
@@ -184,3 +185,99 @@ class TestPlaintoFtsClausePostgreSQL:
         mock_settings.db_backend = "postgresql"
         _, order, _ = plainto_fts_clause("text", "test")
         assert order == ""
+
+
+# --- quick_belief_search (RBAC tag filter forwarding) ---
+
+
+class TestQuickBeliefSearchVisibility:
+    """The chat `search_beliefs` tool path must forward the caller's RBAC tags."""
+
+    @patch("reasons_service.db.search.rms_api.search_beliefs_fts")
+    def test_forwards_visible_to_to_search_beliefs_fts(self, mock_fts):
+        mock_fts.return_value = []
+        from reasons_service.db.search import quick_belief_search
+
+        quick_belief_search(
+            UUID("00000000-0000-0000-0000-000000000001"),
+            "pipeline risk",
+            20,
+            visible_to=["tag-a", "tag-b"],
+        )
+        mock_fts.assert_called_once_with(
+            UUID("00000000-0000-0000-0000-000000000001"),
+            "pipeline risk",
+            60,
+            visible_to=["tag-a", "tag-b"],
+        )
+
+    @patch("reasons_service.db.search.rms_api.search_beliefs_fts")
+    def test_defaults_to_no_visible_to(self, mock_fts):
+        mock_fts.return_value = []
+        from reasons_service.db.search import quick_belief_search
+
+        quick_belief_search(UUID("00000000-0000-0000-0000-000000000001"), "query")
+        mock_fts.assert_called_once_with(
+            UUID("00000000-0000-0000-0000-000000000001"),
+            "query",
+            30,
+            visible_to=None,
+        )
+
+
+# --- chat _execute_tool search_beliefs (RBAC tag filter forwarding) ---
+
+
+class TestChatSearchToolVisibility:
+    def test_search_beliefs_tool_passes_visible_to(self):
+        import json as _json
+
+        from reasons_service.chat import _execute_tool
+
+        with patch("reasons_service.chat.quick_belief_search") as mock_qbs, patch(
+            "reasons_service.chat.search_source_chunks"
+        ) as mock_ssc:
+            mock_qbs.return_value = ("[IN] b1 — matched belief", [])
+            mock_ssc.return_value = ("", [])
+
+            result = _json.loads(
+                _execute_tool(
+                    "search_beliefs",
+                    {"query": "pipeline"},
+                    [UUID("00000000-0000-0000-0000-000000000001")],
+                    ["tag-a"],
+                )
+            )
+
+        mock_qbs.assert_called_once_with(
+            UUID("00000000-0000-0000-0000-000000000001"),
+            "pipeline",
+            20,
+            visible_to=["tag-a"],
+        )
+        assert "belief_context" in result
+
+    def test_search_beliefs_tool_passes_none_visible_to(self):
+        import json as _json
+
+        from reasons_service.chat import _execute_tool
+
+        with patch("reasons_service.chat.quick_belief_search") as mock_qbs, patch(
+            "reasons_service.chat.search_source_chunks"
+        ) as mock_ssc:
+            mock_qbs.return_value = ("[IN] b1 — matched belief", [])
+            mock_ssc.return_value = ("", [])
+
+            _execute_tool(
+                "search_beliefs",
+                {"query": "pipeline"},
+                [UUID("00000000-0000-0000-0000-000000000001")],
+                None,
+            )
+
+        mock_qbs.assert_called_once_with(
+            UUID("00000000-0000-0000-0000-000000000001"),
+            "pipeline",
+            20,
+            visible_to=None,
+        )
