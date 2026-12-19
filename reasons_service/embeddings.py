@@ -14,6 +14,11 @@ from reasons_service.db.models import Embedding, Entry, Source
 from reasons_service.rms import api as rms_api
 
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+# Pinned revision of Qdrant/bge-small-en-v1.5-onnx-Q, the HuggingFace repo fastembed
+# downloads EMBED_MODEL from. Pinning guarantees every machine resolves the same
+# weights, so embeddings — and therefore search results — stay stable even if the
+# upstream repo is updated.
+EMBED_MODEL_REVISION = "aa8f8b060edb00e03bfdd08813a2949946c8ba55"
 
 # Lazy-loaded model singleton
 _model = None
@@ -23,7 +28,7 @@ def _get_model():
     from fastembed import TextEmbedding
     global _model
     if _model is None:
-        _model = TextEmbedding(EMBED_MODEL)
+        _model = TextEmbedding(EMBED_MODEL, revision=EMBED_MODEL_REVISION)
     return _model
 
 
