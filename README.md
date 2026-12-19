@@ -153,6 +153,7 @@ Full-text search via PostgreSQL GIN indexes. Vector similarity via pgvector.
 | `REASONS_LLM` | `true` | Set `false` for data-only mode |
 | `REASONS_SERVICE_API_KEY` | — | API key for authenticated access |
 | `MCP_ISSUER_URL` | `https://reasons.reasonsforge.com/mcp` | MCP OAuth issuer |
+| `MCP_ALLOWED_ORIGINS` | origin of `MCP_ISSUER_URL` | Comma-separated origins allowed for browser-based MCP clients (DNS rebinding protection) |
 
 ## Related Projects
 

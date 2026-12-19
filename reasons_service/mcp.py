@@ -4,9 +4,11 @@ import base64
 import json
 import secrets
 import time
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from mcp.types import INVALID_PARAMS
 from starlette.requests import Request
@@ -21,6 +23,48 @@ VALID_SCOPES = frozenset({SCOPE_READ, SCOPE_PROPOSE, SCOPE_REVIEW})
 
 BASE_URL = settings.mcp_base_url
 TIMEOUT = 120.0
+
+# --- Transport security (DNS rebinding protection) ---
+
+
+def _transport_security_settings() -> TransportSecuritySettings:
+    """Enable DNS rebinding protection with an explicit origin allowlist.
+
+    The MCP SDK validates the ``Host`` and ``Origin`` headers of incoming
+    requests. Browser-based MCP clients must therefore be explicitly
+    allowlisted via ``MCP_ALLOWED_ORIGINS`` (comma-separated). Local
+    development origins are always allowed.
+    """
+    issuer = urlsplit(settings.mcp_issuer_url)
+    issuer_origin = f"{issuer.scheme}://{issuer.netloc}"
+
+    allowed_origins = [
+        origin.strip()
+        for origin in settings.mcp_allowed_origins.split(",")
+        if origin.strip()
+    ]
+    if issuer_origin not in allowed_origins:
+        allowed_origins.append(issuer_origin)
+    # Local development (browser clients on localhost)
+    for local_origin in (
+        "http://localhost:*",
+        "http://127.0.0.1:*",
+        "http://[::1]:*",
+    ):
+        if local_origin not in allowed_origins:
+            allowed_origins.append(local_origin)
+
+    allowed_hosts = [issuer.netloc]
+    for local_host in ("localhost:*", "127.0.0.1:*", "[::1]:*"):
+        if local_host not in allowed_hosts:
+            allowed_hosts.append(local_host)
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
 
 # --- Auth configuration (conditional on Google OAuth being set up) ---
 
@@ -51,7 +95,7 @@ mcp = FastMCP(
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
-    transport_security={"enable_dns_rebinding_protection": False},
+    transport_security=_transport_security_settings(),
     **_auth_kwargs,
 )
 

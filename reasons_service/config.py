@@ -66,6 +66,9 @@ class Settings(BaseModel):
     api_key: str = os.getenv("REASONS_SERVICE_API_KEY", os.getenv("EXPERT_SERVICE_API_KEY", ""))
     mcp_issuer_url: str = os.getenv("MCP_ISSUER_URL", "https://reasons.reasonsforge.com/mcp")
     mcp_base_url: str = os.getenv("MCP_BASE_URL", "http://localhost:8000")
+    # Comma-separated allowlist of origins for browser-based MCP clients.
+    # Defaults to the origin of MCP_ISSUER_URL (same-origin web UI is always allowed).
+    mcp_allowed_origins: str = os.getenv("MCP_ALLOWED_ORIGINS", "")
     public_registration: bool = os.getenv("REASONS_PUBLIC_REGISTRATION", "false").lower() in ("true", "1", "yes")
     # Rate limiting
     rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() in ("true", "1", "yes")
