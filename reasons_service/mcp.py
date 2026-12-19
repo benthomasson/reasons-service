@@ -8,7 +8,7 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.types import ErrorData, INVALID_PARAMS, INVALID_REQUEST
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -168,7 +168,10 @@ def _headers() -> dict[str, str]:
         return {"Authorization": f"Bearer {access_token.token}"}
     if settings.api_key:
         return {"Authorization": f"Bearer {settings.api_key}"}
-    return {}
+    raise McpError(ErrorData(
+        code=INVALID_REQUEST,
+        message="No credentials available: authenticate via MCP OAuth or configure REASONS_SERVICE_API_KEY",
+    ))
 
 
 def _require_scope(*scopes: str) -> None:
@@ -177,11 +180,26 @@ def _require_scope(*scopes: str) -> None:
 
     access_token = get_access_token()
     if not access_token:
-        return
+        # No MCP OAuth session — only permitted when a static API key is the
+        # configured credential (it authenticates at the REST layer).
+        if settings.api_key:
+            return
+        raise McpError(ErrorData(
+            code=INVALID_REQUEST,
+            message="Authentication required: no MCP access token in context",
+        ))
     if not access_token.scopes:
-        return
+        # Tokens must be issued with at least one scope; an unscoped token
+        # grants nothing rather than everything.
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Access token has no scopes; required scope: {' or '.join(scopes)}",
+        ))
     if not any(s in access_token.scopes for s in scopes):
-        raise McpError(INVALID_PARAMS, f"Missing required scope: {' or '.join(scopes)}")
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Missing required scope: {' or '.join(scopes)}",
+        ))
 
 
 async def _resolve(domain: str) -> str:

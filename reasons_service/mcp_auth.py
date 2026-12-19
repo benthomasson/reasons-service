@@ -18,7 +18,6 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from pydantic import AnyUrl
 from sqlalchemy import delete, select
 
 from reasons_service.db.connection import async_session
@@ -27,22 +26,13 @@ from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
 
 
-class _OpenClient(OAuthClientInformationFull):
-    """Client that accepts any redirect_uri. Used for auto-registered clients
-    where we don't know the redirect URIs in advance."""
-
-    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        if redirect_uri is not None:
-            return redirect_uri
-        if self.redirect_uris and len(self.redirect_uris) == 1:
-            return self.redirect_uris[0]
-        from mcp.shared.auth import InvalidRedirectUriError
-        raise InvalidRedirectUriError("redirect_uri must be specified")
-
-
 def _client_from_row(row: McpClient) -> OAuthClientInformationFull:
-    cls = _OpenClient if row.is_open else OAuthClientInformationFull
-    return cls.model_validate(row.client_data)
+    # Every stored client is validated strictly: a redirect_uri must match one
+    # of the client's registered URIs. Rows previously persisted by automatic
+    # client registration (marked is_open) accepted any redirect_uri and are no
+    # longer honored — clients must register through the dynamic registration
+    # endpoint, which records their real redirect URIs.
+    return OAuthClientInformationFull.model_validate(row.client_data)
 
 
 def _access_token_from_row(row: McpAccessToken) -> AccessToken:
@@ -78,34 +68,24 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         async with async_session() as session:
             row = await session.get(McpClient, client_id)
-            if row:
-                return _client_from_row(row)
-
-        client = _OpenClient(
-            client_id=client_id,
-            redirect_uris=["https://placeholder.invalid/callback"],
-            token_endpoint_auth_method="none",
-        )
-        async with async_session() as session:
-            session.add(McpClient(
-                client_id=client_id,
-                client_data=client.model_dump(mode="json"),
-                is_open=True,
-            ))
-            await session.commit()
-        return client
+        if row:
+            return _client_from_row(row)
+        # Unknown clients are not auto-registered: a client_id that was never
+        # issued through the dynamic registration endpoint must not be usable
+        # (or persisted as an open client that accepts any redirect_uri).
+        return None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         async with async_session() as session:
             row = await session.get(McpClient, client_info.client_id)
             if row:
                 row.client_data = client_info.model_dump(mode="json")
-                row.is_open = isinstance(client_info, _OpenClient)
+                row.is_open = False
             else:
                 session.add(McpClient(
                     client_id=client_info.client_id,
                     client_data=client_info.model_dump(mode="json"),
-                    is_open=isinstance(client_info, _OpenClient),
+                    is_open=False,
                 ))
             await session.commit()
 
@@ -138,7 +118,10 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     @staticmethod
     def _validate_scopes(scopes: list[str]) -> list[str]:
         if not scopes:
-            return []
+            raise TokenError(
+                error="invalid_scope",
+                error_description="At least one scope is required (one of: reasons:read, reasons:propose, reasons:review)",
+            )
         invalid = set(scopes) - VALID_SCOPES
         if invalid:
             raise TokenError(error="invalid_scope", error_description=f"Invalid scopes: {', '.join(sorted(invalid))}")
