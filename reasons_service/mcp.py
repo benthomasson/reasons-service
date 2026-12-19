@@ -49,7 +49,13 @@ if settings.google_client_id and settings.google_client_secret:
 mcp = FastMCP(
     "reasons-service",
     stateless_http=True,
-    json_response=True,
+    # Stream responses as SSE instead of a single buffered JSON body.
+    # With json_response=True nothing reaches the client until the tool
+    # finishes, so any intermediary proxy read_timeout shorter than the
+    # tool's wall-clock duration severs the connection into a 502 with no
+    # partial result. The SSE streamable-HTTP mode emits keep-alive pings
+    # (sse-starlette default: every 15s) while a tool runs, which keeps the
+    # connection open through long-running tool invocations.
     streamable_http_path="/",
     transport_security={"enable_dns_rebinding_protection": False},
     **_auth_kwargs,
