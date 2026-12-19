@@ -17,7 +17,7 @@ from sqlalchemy.orm import selectinload
 from reasons_service.chunking import chunk_markdown
 from reasons_service.config import settings
 from reasons_service.db.connection import get_session, get_sync_session
-from reasons_service.db.models import Domain, Entry, Proposal, Source, SourceChunk, Summary, Topic, User, entry_sources, summary_sources
+from reasons_service.db.models import Claim, Domain, Entry, Proposal, Source, SourceChunk, Summary, Topic, User, entry_sources, summary_sources
 from reasons_service.db.search import fts_clause
 from reasons_service.rms import api as rms_api
 
@@ -1112,8 +1112,16 @@ async def import_beliefs(
     domain_id: UUID,
     data: ClaimsImportRequest,
     request: Request,
+    session: AsyncSession = Depends(get_session),
 ):
-    """Bulk import or update beliefs in RMS from a file-based expert repo."""
+    """Bulk import or update beliefs in RMS from a file-based expert repo.
+
+    Bulk import is a privileged EDIT_BELIEFS operation that applies beliefs
+    directly to RMS. To keep the claim review workflow intact, every imported
+    or updated belief is also mirrored into the `claims` table with
+    review_status='accepted' — the importing editor acts as the reviewer, and
+    the action is audit-logged with an explicit review note.
+    """
 
     def _do_import():
         imported = 0
@@ -1153,12 +1161,46 @@ async def import_beliefs(
         return {"imported": imported, "updated": updated, "unchanged": unchanged}
 
     result = await asyncio.to_thread(_do_import)
+
+    # Mirror imported/updated claims into the claims table so the review
+    # workflow retains a record of every belief that entered RMS via import.
+    claims_recorded = 0
+    for c in data.claims:
+        existing = await session.execute(
+            select(Claim).where(Claim.domain_id == domain_id, Claim.id == c.id)
+        )
+        claim = existing.scalar_one_or_none()
+        if claim is None:
+            session.add(Claim(
+                id=c.id,
+                domain_id=domain_id,
+                text=c.text,
+                status=c.status,
+                source=c.source,
+                source_hash=c.source_hash,
+                review_status="accepted",
+            ))
+            claims_recorded += 1
+        else:
+            claim.text = c.text
+            claim.status = c.status
+            claim.source = c.source
+            claim.source_hash = c.source_hash
+            claim.review_status = "accepted"
+            claims_recorded += 1
+    await session.commit()
+
+    result["claims_recorded"] = claims_recorded
     fire_audit(audit_log(
         actor=request.state.user.identity,
         action="import.beliefs",
         resource_type="import",
         domain_id=domain_id,
-        metadata=result,
+        metadata={
+            **result,
+            "review": "bulk import bypasses the pending review gate; "
+                      "claims auto-accepted by the importing editor",
+        },
     ))
     return result
 

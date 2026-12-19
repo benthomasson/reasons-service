@@ -205,6 +205,33 @@ class Summary(Base):
     sources = relationship("Source", secondary=summary_sources, back_populates="summaries")
 
 
+class Claim(Base):
+    """A belief claim tracked through the review workflow.
+
+    Mirrors the `claims` SQL table (see db/schema.sql). `review_status` is the
+    human review gate: claims land here as 'pending' and are promoted to
+    'accepted' (or 'rejected') by a reviewer.
+    """
+
+    __tablename__ = "claims"
+
+    id = Column(String, primary_key=True)
+    domain_id = Column(Uuid(as_uuid=True), ForeignKey("domains.id", ondelete="CASCADE"), primary_key=True)
+    text = Column(Text, nullable=False)
+    status = Column(String, nullable=False, default="IN", server_default="IN")
+    source = Column(String)
+    source_hash = Column(String)
+    review_status = Column(String, nullable=False, default="pending", server_default="pending")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+    domain = relationship("Domain")
+
+
 class Nogood(Base):
     __tablename__ = "nogoods"
 
