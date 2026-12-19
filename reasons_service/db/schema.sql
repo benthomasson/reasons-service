@@ -298,6 +298,17 @@ CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- Shared OAuth state: pending Google authorizations and issued MCP
+-- authorization codes, so the callback can land on any worker.
+CREATE TABLE IF NOT EXISTS mcp_oauth_state (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    data JSONB NOT NULL,
+    expires_at INT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    PRIMARY KEY (kind, key)
+);
+
 -- Audit log (append-only)
 CREATE TABLE IF NOT EXISTS audit_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
