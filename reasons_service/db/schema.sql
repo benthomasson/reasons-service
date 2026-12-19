@@ -97,19 +97,6 @@ CREATE TABLE IF NOT EXISTS summary_sources (
     UNIQUE(summary_id, summary_domain_id, source_id)
 );
 
-CREATE TABLE IF NOT EXISTS claims (
-    id TEXT NOT NULL,
-    domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-    text TEXT NOT NULL,
-    status TEXT DEFAULT 'IN' CHECK (status IN ('IN', 'OUT', 'STALE', 'PROPOSED')),
-    source TEXT,
-    source_hash TEXT,
-    review_status TEXT DEFAULT 'pending' CHECK (review_status IN ('pending', 'accepted', 'rejected')),
-    created_at TIMESTAMPTZ DEFAULT now(),
-    updated_at TIMESTAMPTZ DEFAULT now(),
-    PRIMARY KEY (id, domain_id)
-);
-
 CREATE TABLE IF NOT EXISTS nogoods (
     id TEXT NOT NULL,
     domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
@@ -151,18 +138,6 @@ CREATE TABLE IF NOT EXISTS proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_domain ON proposals(domain_id);
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(domain_id, status);
-
-CREATE TABLE IF NOT EXISTS pipeline_runs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-    graph_name TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    status TEXT DEFAULT 'running' CHECK (status IN ('running', 'paused', 'completed', 'failed')),
-    progress JSONB DEFAULT '{}',
-    started_at TIMESTAMPTZ DEFAULT now(),
-    completed_at TIMESTAMPTZ,
-    error TEXT
-);
 
 CREATE TABLE IF NOT EXISTS embeddings (
     id SERIAL PRIMARY KEY,
@@ -357,8 +332,6 @@ CREATE TABLE IF NOT EXISTS source_chunks (
 -- Full-text search indexes
 CREATE INDEX IF NOT EXISTS idx_entries_fts ON entries
     USING gin(to_tsvector('english', coalesce(title, '') || ' ' || content));
-CREATE INDEX IF NOT EXISTS idx_claims_fts ON claims
-    USING gin(to_tsvector('english', text));
 CREATE INDEX IF NOT EXISTS idx_rms_nodes_fts ON rms_nodes
     USING gin(to_tsvector('english', text));
 
@@ -370,8 +343,6 @@ CREATE INDEX IF NOT EXISTS idx_source_chunks_fts ON source_chunks
 CREATE INDEX IF NOT EXISTS idx_sources_domain ON sources(domain_id);
 CREATE INDEX IF NOT EXISTS idx_entries_domain ON entries(domain_id);
 CREATE INDEX IF NOT EXISTS idx_entries_topic ON entries(domain_id, topic);
-CREATE INDEX IF NOT EXISTS idx_claims_domain ON claims(domain_id);
-CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(domain_id, status);
 CREATE INDEX IF NOT EXISTS idx_rms_nodes_domain ON rms_nodes(domain_id);
 CREATE INDEX IF NOT EXISTS idx_rms_nodes_status ON rms_nodes(domain_id, truth_value);
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_node ON rms_justifications(node_id, domain_id);
@@ -379,7 +350,6 @@ CREATE INDEX IF NOT EXISTS idx_rms_nogoods_domain ON rms_nogoods(domain_id);
 CREATE INDEX IF NOT EXISTS idx_rms_log_domain ON rms_propagation_log(domain_id);
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_antecedents ON rms_justifications USING gin(antecedents);
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_outlist ON rms_justifications USING gin(outlist);
-CREATE INDEX IF NOT EXISTS idx_pipeline_domain ON pipeline_runs(domain_id);
 CREATE INDEX IF NOT EXISTS idx_embeddings_domain ON embeddings(domain_id);
 CREATE INDEX IF NOT EXISTS idx_entry_sources_entry ON entry_sources(entry_id, entry_domain_id);
 CREATE INDEX IF NOT EXISTS idx_entry_sources_source ON entry_sources(source_id);

@@ -137,7 +137,7 @@ reasons-service/
 | `domains` | Multi-domain knowledge base isolation |
 | `sources` | Imported documentation chunks |
 | `entries` | Analysis entries and summaries |
-| `claims` | Beliefs with IN/OUT truth values |
+| `rms_nodes` | Beliefs with IN/OUT truth values (managed via `rms/api.py`) |
 | `nogoods` | Recorded contradictions |
 | `topics` | Topic structure for browsing |
 
