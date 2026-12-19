@@ -18,6 +18,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
@@ -147,11 +148,15 @@ def main():
             domain_id = str(row[0])
             print(f"Using existing domain: {domain_name} ({domain_id})")
 
-            # Clear existing RMS data for this domain
-            for table in ("rms_propagation_log", "rms_justifications",
+            # Clear existing RMS data for this domain.
+            # NOTE: rms_propagation_log is deliberately NOT cleared — it is the
+            # provenance/audit trail showing how each belief reached its current
+            # truth value. Wiping it makes post-import state untraceable. The
+            # import is instead recorded below as a distinct provenance entry.
+            for table in ("rms_justifications",
                           "rms_nogoods", "rms_network_meta", "rms_nodes"):
                 cur.execute(f"DELETE FROM {table} WHERE domain_id = %s", (domain_id,))
-            print("  Cleared existing RMS data")
+            print("  Cleared existing RMS data (propagation log preserved)")
         else:
             cur.execute(
                 "INSERT INTO domains (name, description) VALUES (%s, %s) RETURNING id",
@@ -159,6 +164,25 @@ def main():
             )
             domain_id = str(cur.fetchone()[0])
             print(f"Created domain: {domain_name} ({domain_id})")
+
+        # Record the import itself in the propagation log so the provenance
+        # trail shows where the imported state came from. Bulk rows are written
+        # directly (bypassing the RMS engine), so this entry is the only trace
+        # of how the post-import truth values were established.
+        cur.execute(
+            "INSERT INTO rms_propagation_log (domain_id, timestamp, action, target, value) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (domain_id,
+             datetime.now(timezone.utc).isoformat(),
+             "IMPORT",
+             "bulk_import",
+             json.dumps({
+                 "db_path": db_path,
+                 "nodes": len(nodes),
+                 "justifications": len(justifications),
+                 "nogoods": len(nogoods),
+             })),
+        )
 
         # Check if SQLite has source_url column
         has_source_url = "source_url" in [k for k in nodes[0].keys()] if nodes else False
