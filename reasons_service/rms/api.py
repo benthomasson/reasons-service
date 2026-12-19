@@ -445,6 +445,167 @@ def import_network(domain_id: UUID, network) -> dict:
     return {"node_count": node_count, "nogood_count": nogood_count}
 
 
+# --- Orphaned reference cleanup (JSONB/JSON arrays are not FK-join tables) ---
+
+def _filter_ids(raw, existing: set[str]) -> list[str]:
+    """Return node IDs from a JSON array, dropping IDs that no longer exist.
+
+    *raw* may be a JSON string (SQLite storage), a list (PostgreSQL JSONB),
+    or None. Order is preserved; duplicates are kept as-is.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        import json as _json
+        try:
+            raw = _json.loads(raw) if raw else []
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [n for n in raw if isinstance(n, str) and n in existing]
+
+
+def _prune_sqlite_arrays(domain_id: UUID) -> dict:
+    """Remove references to deleted nodes from reasons_lib SQLite JSON arrays."""
+    import json as _json
+    import sqlite3
+
+    db = _db_path(domain_id)
+    if not Path(db).exists():
+        return {"nogoods_updated": 0, "justifications_updated": 0, "legacy_nogoods_updated": 0}
+
+    conn = sqlite3.connect(db)
+    try:
+        existing = {row[0] for row in conn.execute("SELECT id FROM nodes")}
+
+        nogoods_updated = 0
+        for ng_id, nodes_json in conn.execute("SELECT id, nodes_json FROM nogoods").fetchall():
+            kept = _filter_ids(nodes_json, existing)
+            if kept != (_json.loads(nodes_json) if nodes_json else []):
+                conn.execute(
+                    "UPDATE nogoods SET nodes_json = ? WHERE id = ?",
+                    (_json.dumps(kept), ng_id),
+                )
+                nogoods_updated += 1
+
+        justifications_updated = 0
+        rows = conn.execute(
+            "SELECT rowid, antecedents_json, outlist_json FROM justifications"
+        ).fetchall()
+        for rowid, ant_json, out_json in rows:
+            kept_ant = _filter_ids(ant_json, existing)
+            kept_out = _filter_ids(out_json, existing)
+            if (kept_ant != (_json.loads(ant_json) if ant_json else [])
+                    or kept_out != (_json.loads(out_json) if out_json else [])):
+                conn.execute(
+                    "UPDATE justifications SET antecedents_json = ?, outlist_json = ? WHERE rowid = ?",
+                    (_json.dumps(kept_ant), _json.dumps(kept_out), rowid),
+                )
+                justifications_updated += 1
+
+        if nogoods_updated or justifications_updated:
+            conn.commit()
+    finally:
+        conn.close()
+    return {
+        "nogoods_updated": nogoods_updated,
+        "justifications_updated": justifications_updated,
+        "legacy_nogoods_updated": 0,
+    }
+
+
+def _prune_pg_arrays(domain_id: UUID) -> dict:
+    """Remove references to deleted nodes from PostgreSQL JSONB arrays."""
+    import json as _json
+
+    from reasons_service.db.connection import get_sync_session
+    from sqlalchemy import text
+
+    pid = str(domain_id)
+    with get_sync_session() as session:
+        existing = {
+            row[0] for row in session.execute(
+                text("SELECT id FROM rms_nodes WHERE domain_id = :pid"), {"pid": pid}
+            )
+        }
+
+        nogoods_updated = 0
+        rows = session.execute(
+            text("SELECT id, nodes FROM rms_nogoods WHERE domain_id = :pid"), {"pid": pid}
+        ).fetchall()
+        for ng_id, nodes in rows:
+            if kept := [n for n in (nodes or []) if isinstance(n, str) and n in existing]:
+                if kept != (nodes or []):
+                    session.execute(
+                        text("UPDATE rms_nogoods SET nodes = :nodes WHERE domain_id = :pid AND id = :nid"),
+                        {"nodes": _json.dumps(kept), "pid": pid, "nid": ng_id},
+                    )
+                    nogoods_updated += 1
+
+        justifications_updated = 0
+        rows = session.execute(
+            text(
+                "SELECT id, antecedents, outlist FROM rms_justifications "
+                "WHERE domain_id = :pid AND (antecedents != '[]'::jsonb OR outlist != '[]'::jsonb)"
+            ),
+            {"pid": pid},
+        ).fetchall()
+        for jid, antecedents, outlist in rows:
+            kept_ant = [n for n in (antecedents or []) if isinstance(n, str) and n in existing]
+            kept_out = [n for n in (outlist or []) if isinstance(n, str) and n in existing]
+            if kept_ant != (antecedents or []) or kept_out != (outlist or []):
+                session.execute(
+                    text(
+                        "UPDATE rms_justifications SET antecedents = :a, outlist = :o "
+                        "WHERE id = :jid AND domain_id = :pid"
+                    ),
+                    {"a": _json.dumps(kept_ant), "o": _json.dumps(kept_out), "jid": jid, "pid": pid},
+                )
+                justifications_updated += 1
+
+        # Legacy service-owned nogoods table stores claim IDs as JSONB too.
+        legacy_nogoods_updated = 0
+        try:
+            rows = session.execute(
+                text("SELECT id, claim_ids FROM nogoods WHERE domain_id = :pid"), {"pid": pid}
+            ).fetchall()
+        except Exception:
+            rows = []  # table absent (e.g. fresh SQLite-managed schema)
+        for ng_id, claim_ids in rows:
+            if kept := [c for c in (claim_ids or []) if isinstance(c, str) and c in existing]:
+                if kept != (claim_ids or []):
+                    session.execute(
+                        text("UPDATE nogoods SET claim_ids = :c WHERE domain_id = :pid AND id = :nid"),
+                        {"c": _json.dumps(kept), "pid": pid, "nid": ng_id},
+                    )
+                    legacy_nogoods_updated += 1
+
+        session.commit()
+
+    return {
+        "nogoods_updated": nogoods_updated,
+        "justifications_updated": justifications_updated,
+        "legacy_nogoods_updated": legacy_nogoods_updated,
+    }
+
+
+def remove_orphaned_references(domain_id: UUID) -> dict:
+    """Prune references to nonexistent nodes from nogood/justification ID arrays.
+
+    ``rms_nogoods.nodes`` and ``rms_justifications.antecedents``/``outlist``
+    (and the legacy ``nogoods.claim_ids``) store node IDs as JSON/JSONB arrays
+    rather than FK join tables, so deleting a belief node leaves dangling
+    references that cause silent TMS propagation failures. This hook scans the
+    arrays and drops IDs whose node no longer exists.
+
+    Returns counts of updated rows per table.
+    """
+    if _is_sqlite():
+        return _prune_sqlite_arrays(domain_id)
+    return _prune_pg_arrays(domain_id)
+
+
 # --- Belief/nogood count helpers (avoids direct rms_nodes SQL) ---
 
 def trace_access_tags(domain_id: UUID, node_id: str, visible_to: list[str] | None = None) -> dict:

@@ -194,6 +194,39 @@ def main():
                  ng["resolution"] if "resolution" in ng.keys() else ""),
             )
 
+        # nodes/antecedents/outlist are JSONB arrays, not FK join tables:
+        # drop references to node IDs that were not inserted above so TMS
+        # propagation doesn't trip over orphaned references.
+        cur.execute("SELECT id FROM rms_nodes WHERE domain_id = %s", (domain_id,))
+        existing_ids = {row[0] for row in cur.fetchall()}
+
+        def _kept(raw):
+            return json.dumps([n for n in json.loads(raw or "[]") if n in existing_ids])
+
+        cur.execute(
+            "SELECT id, nodes FROM rms_nogoods WHERE domain_id = %s", (domain_id,)
+        )
+        for ng_id, nodes in cur.fetchall():
+            if nodes is not None and _kept(nodes) != nodes:
+                cur.execute(
+                    "UPDATE rms_nogoods SET nodes = %s WHERE domain_id = %s AND id = %s",
+                    (_kept(nodes), domain_id, ng_id),
+                )
+
+        cur.execute(
+            "SELECT id, antecedents, outlist FROM rms_justifications WHERE domain_id = %s",
+            (domain_id,),
+        )
+        for j_id, antecedents, outlist in cur.fetchall():
+            kept_ant = _kept(antecedents) if antecedents is not None else None
+            kept_out = _kept(outlist) if outlist is not None else None
+            if kept_ant != antecedents or kept_out != outlist:
+                cur.execute(
+                    "UPDATE rms_justifications SET antecedents = %s, outlist = %s "
+                    "WHERE domain_id = %s AND id = %s",
+                    (kept_ant, kept_out, domain_id, j_id),
+                )
+
         # Import sources
         source_count = 0
         if sources_dir:

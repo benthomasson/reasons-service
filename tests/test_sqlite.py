@@ -295,6 +295,144 @@ class TestImportNetwork:
         assert count_beliefs(FAKE_DOMAIN_ID, None) == 0
 
 
+# --- remove_orphaned_references (JSONB/JSON arrays are not FK join tables) ---
+
+
+class TestRemoveOrphanedReferences:
+    def _make_db(self, tmp_path, nodes=None, nogoods=None, justifications=None):
+        """Create a reasons_lib-compatible SQLite database with ID arrays."""
+        from reasons_lib.storage import SCHEMA
+        db_path = tmp_path / str(FAKE_DOMAIN_ID) / "reasons.db"
+        db_path.parent.mkdir(parents=True)
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA)
+        for nid, text, tv in nodes or []:
+            conn.execute(
+                "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+                (nid, text, tv),
+            )
+        for ng_id, nodes_json in nogoods or []:
+            conn.execute(
+                "INSERT INTO nogoods (id, nodes_json) VALUES (?, ?)",
+                (ng_id, nodes_json),
+            )
+        for node_id, ant_json, out_json in justifications or []:
+            conn.execute(
+                "INSERT INTO justifications (node_id, type, antecedents_json, outlist_json) "
+                "VALUES (?, ?, ?, ?)",
+                (node_id, "SL", ant_json, out_json),
+            )
+        conn.commit()
+        conn.close()
+        return tmp_path
+
+    def _dump(self, tmp_path):
+        db = tmp_path / str(FAKE_DOMAIN_ID) / "reasons.db"
+        conn = sqlite3.connect(str(db))
+        try:
+            nogoods = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
+            justs = conn.execute(
+                "SELECT node_id, antecedents_json, outlist_json FROM justifications"
+            ).fetchall()
+        finally:
+            conn.close()
+        return nogoods, justs
+
+    @patch("reasons_service.rms.api.settings")
+    def test_prunes_deleted_node_from_nogood_and_justification(self, mock_settings, tmp_path):
+        data_dir = self._make_db(
+            tmp_path,
+            nodes=[("b1", "Belief one", "IN"), ("b3", "Belief three", "IN")],
+            nogoods=[("ng-001", '["b1", "ghost"]')],
+            justifications=[("b3", '["b1", "ghost"]', '["b1"]')],
+        )
+        mock_settings.db_backend = "sqlite"
+        mock_settings.data_dir = data_dir
+
+        from reasons_service.rms.api import remove_orphaned_references
+        result = remove_orphaned_references(FAKE_DOMAIN_ID)
+
+        assert result["nogoods_updated"] == 1
+        assert result["justifications_updated"] == 1
+        nogoods, justs = self._dump(tmp_path)
+        assert nogoods == [("ng-001", '["b1"]')]
+        assert justs == [("b3", '["b1"]', '["b1"]')]
+
+    @patch("reasons_service.rms.api.settings")
+    def test_no_changes_when_all_references_resolve(self, mock_settings, tmp_path):
+        data_dir = self._make_db(
+            tmp_path,
+            nodes=[("b1", "Belief one", "IN"), ("b2", "Belief two", "IN")],
+            nogoods=[("ng-001", '["b1", "b2"]')],
+            justifications=[("b2", '["b1"]', '[]')],
+        )
+        mock_settings.db_backend = "sqlite"
+        mock_settings.data_dir = data_dir
+
+        from reasons_service.rms.api import remove_orphaned_references
+        result = remove_orphaned_references(FAKE_DOMAIN_ID)
+
+        assert result["nogoods_updated"] == 0
+        assert result["justifications_updated"] == 0
+        nogoods, justs = self._dump(tmp_path)
+        assert nogoods == [("ng-001", '["b1", "b2"]')]
+        assert justs == [("b2", '["b1"]', '[]')]
+
+    @patch("reasons_service.rms.api.settings")
+    def test_nonexistent_db_is_noop(self, mock_settings, tmp_path):
+        mock_settings.db_backend = "sqlite"
+        mock_settings.data_dir = tmp_path
+
+        from reasons_service.rms.api import remove_orphaned_references
+        result = remove_orphaned_references(FAKE_DOMAIN_ID)
+        assert result == {
+            "nogoods_updated": 0,
+            "justifications_updated": 0,
+            "legacy_nogoods_updated": 0,
+        }
+
+    @patch("reasons_service.rms.api.settings")
+    def test_restores_consistent_truth_values_after_prune(self, mock_settings, tmp_path):
+        """End-to-end: pruning refs to a deleted node lets reasons_lib re-propagate."""
+        from reasons_lib.network import Network, Justification
+        from reasons_lib.storage import Storage
+
+        mock_settings.db_backend = "sqlite"
+        mock_settings.data_dir = tmp_path
+
+        # Build a valid network: c depends on b1 (and a now-deleted node).
+        db = tmp_path / str(FAKE_DOMAIN_ID) / "reasons.db"
+        db.parent.mkdir(parents=True)
+        store = Storage(str(db))
+        net = Network()
+        net.add_node("b1", "Belief one")
+        net.add_node("ghost", "Doomed")
+        net.add_node("c", "Conclusion")
+        net.add_justification("c", Justification("SL", ["b1", "ghost"], []))
+        store.save(net)
+        store.close()
+
+        # Delete the node behind reasons_lib's back (as an admin/SQL would).
+        conn = sqlite3.connect(str(db))
+        conn.execute("DELETE FROM nodes WHERE id = 'ghost'")
+        conn.commit()
+        conn.close()
+
+        from reasons_service.rms.api import remove_orphaned_references, show_node
+        result = remove_orphaned_references(FAKE_DOMAIN_ID)
+        assert result["justifications_updated"] == 1
+
+        # c no longer rests on a dangling antecedent — it is IN again.
+        detail = show_node(FAKE_DOMAIN_ID, "c")
+        assert detail["truth_value"] == "IN"
+        assert detail["justifications"] == [{
+            "type": "SL",
+            "antecedents": ["b1"],
+            "outlist": [],
+            "label": "",
+        }] or detail["justifications"][0]["antecedents"] == ["b1"]
+
+
 # --- import_reasons endpoint ---
 
 

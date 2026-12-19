@@ -326,6 +326,13 @@ async def upsert_reasons(
             rms_api.upsert_network, domain_id, network
         )
 
+        # JSONB ID arrays are not FK-join tables — drop refs to nodes the
+        # upload never created so TMS propagation doesn't trip over them.
+        pruned = await asyncio.to_thread(rms_api.remove_orphaned_references, domain_id)
+        if any(pruned.values()):
+            logger.info("import-reasons: pruned orphaned references for domain %s: %s",
+                        domain_id, pruned)
+
         fire_audit(audit_log(
             actor=request.state.user.identity,
             action="import.upsert_reasons",
@@ -383,6 +390,13 @@ async def import_reasons(
         result = await asyncio.to_thread(
             rms_api.import_network, domain_obj.id, network
         )
+
+        # JSONB ID arrays are not FK-join tables — drop refs to nodes the
+        # import never created so TMS propagation doesn't trip over them.
+        pruned = await asyncio.to_thread(rms_api.remove_orphaned_references, domain_obj.id)
+        if any(pruned.values()):
+            logger.info("import-reasons: pruned orphaned references for domain %s: %s",
+                        domain_obj.id, pruned)
 
         logger.info("import-reasons: complete — %d beliefs, %d nogoods imported into '%s'",
                      result["node_count"], result["nogood_count"], name)
