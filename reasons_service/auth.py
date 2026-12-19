@@ -336,27 +336,32 @@ async def verify_auth(
 
     # 2. Database API key (scoped programmatic access)
     if credentials:
-        import hashlib
-        from datetime import datetime, timezone
-        key_hash = hashlib.sha256(credentials.credentials.encode()).hexdigest()
-        result = await session.execute(
-            select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked == False)  # noqa: E712
-        )
-        api_key = result.scalar_one_or_none()
-        if api_key:
-            if api_key.expires_at and api_key.expires_at < datetime.now(timezone.utc):
-                raise HTTPException(status_code=401, detail="API key expired")
-            api_key.last_used_at = datetime.now(timezone.utc)
-            await session.commit()
-            domain_ids = api_key.domain_ids or []
-            user = UserInfo(
-                identity=f"apikey:{api_key.name}",
-                role=api_key.role,
+        try:
+            import hashlib
+            from datetime import datetime, timezone
+            key_hash = hashlib.sha256(credentials.credentials.encode()).hexdigest()
+            result = await session.execute(
+                select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked == False)  # noqa: E712
             )
-            request.state.user = user
-            request.state.api_key_scopes = api_key.scopes or []
-            request.state.api_key_domain_ids = domain_ids
-            return user
+            api_key = result.scalar_one_or_none()
+            if api_key:
+                if api_key.expires_at and api_key.expires_at < datetime.now(timezone.utc):
+                    raise HTTPException(status_code=401, detail="API key expired")
+                api_key.last_used_at = datetime.now(timezone.utc)
+                await session.commit()
+                domain_ids = api_key.domain_ids or []
+                user = UserInfo(
+                    identity=f"apikey:{api_key.name}",
+                    role=api_key.role,
+                )
+                request.state.user = user
+                request.state.api_key_scopes = api_key.scopes or []
+                request.state.api_key_domain_ids = domain_ids
+                return user
+        except HTTPException:
+            raise
+        except Exception:
+            logger.debug("API key lookup failed (table may not exist)", exc_info=True)
 
     # 3. MCP access token (issued by our MCP OAuth provider)
     if credentials:
