@@ -1,9 +1,9 @@
 """MCP server mounted at /mcp — exposes reasons-service tools over streamable HTTP."""
 
-import base64
 import json
 import secrets
 import time
+import warnings
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -58,103 +58,158 @@ mcp = FastMCP(
 
 # --- Google OAuth callback (only when auth is enabled) ---
 
-if _provider:
+# Google's public JWKS endpoint used to verify ID token signatures
+_GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+_GOOGLE_ISSUERS = frozenset({"https://accounts.google.com", "accounts.google.com"})
+_jwks_cache: dict = {"key_set": None}
 
-    @mcp.custom_route("/oauth/callback", methods=["GET"])
-    async def google_oauth_callback(request: Request) -> Response:
-        code = request.query_params.get("code")
-        state = request.query_params.get("state")
-        error = request.query_params.get("error")
 
-        if error:
-            return HTMLResponse(f"Google OAuth error: {error}", status_code=400)
-        if not code or not state:
-            return HTMLResponse("Missing code or state parameter", status_code=400)
+async def _google_key_set(refresh: bool = False):
+    """Fetch (and cache) Google's public JWKS as a JsonWebKey key set."""
+    if _jwks_cache["key_set"] is not None and not refresh:
+        return _jwks_cache["key_set"]
 
-        pending = _provider._pending_auth.pop(state, None)
-        if not pending:
-            return HTMLResponse("Invalid or expired state", status_code=400)
+    with warnings.catch_warnings():
+        # authlib.jose is the long-stable API pinned by pyproject (authlib>=1.3)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from authlib.jose import JsonWebKey
 
-        mcp_params = pending["params"]
-        mcp_client_id = pending["client_id"]
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(_GOOGLE_JWKS_URL, timeout=10.0)
+        resp.raise_for_status()
+        key_set = JsonWebKey.import_key_set(resp.json())
+    _jwks_cache["key_set"] = key_set
+    return key_set
 
-        # Exchange Google auth code for tokens
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://oauth2.googleapis.com/token",
-                data={
-                    "code": code,
-                    "client_id": settings.google_client_id,
-                    "client_secret": settings.google_client_secret,
-                    "redirect_uri": f"{settings.mcp_issuer_url}/oauth/callback",
-                    "grant_type": "authorization_code",
-                },
-                timeout=10.0,
-            )
 
-        if resp.status_code != 200:
-            return HTMLResponse(f"Google token exchange failed: {resp.text}", status_code=502)
+async def _verify_google_id_token(id_token: str) -> dict:
+    """Verify a Google ID token signature against Google's public JWKS.
 
-        google_tokens = resp.json()
-        id_token = google_tokens.get("id_token", "")
+    Cryptographically verifies the RS256 signature and validates the
+    issuer/audience/expiry claims before returning the token claims.
+    Raises an exception (JoseError/ValueError/httpx error) on any failure.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from authlib.jose import jwt
 
-        # Decode Google ID token payload (base64url, no signature verification needed
-        # since we just got it directly from Google's token endpoint over HTTPS)
-        try:
-            payload = id_token.split(".")[1]
-            payload += "=" * (4 - len(payload) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload))
-        except Exception:
-            return HTMLResponse("Failed to decode Google ID token", status_code=502)
+    claims_options = {
+        "iss": {"essential": True, "values": sorted(_GOOGLE_ISSUERS)},
+        "aud": {"essential": True, "value": settings.google_client_id},
+        "exp": {"essential": True},
+    }
 
-        email = claims.get("email", "").strip().lower()
-        if not email or not claims.get("email_verified", False):
-            return HTMLResponse("Email not verified by Google", status_code=403)
+    def _decode(key_set) -> dict:
+        claims = jwt.decode(id_token, key_set, claims_options=claims_options)
+        claims.validate()
+        return dict(claims)
 
-        # Verify user exists in database (auto-register as reader if enabled)
-        from sqlalchemy import select
+    try:
+        return _decode(await _google_key_set())
+    except ValueError as e:
+        # Unknown 'kid' — Google may have rotated keys since we cached the JWKS.
+        if "Key not found" not in str(e):
+            raise
+        return _decode(await _google_key_set(refresh=True))
 
-        from reasons_service.db.connection import async_session
-        from reasons_service.db.models import User
-        from reasons_service.auth import _auto_register
 
-        async with async_session() as session:
-            result = await session.execute(select(User).where(User.email == email))
-            user = result.scalar_one_or_none()
-            if not user:
-                user = await _auto_register(email, email, session)
+async def google_oauth_callback(request: Request) -> Response:
+    code = request.query_params.get("code")
+    state = request.query_params.get("state")
+    error = request.query_params.get("error")
 
+    if error:
+        return HTMLResponse(f"Google OAuth error: {error}", status_code=400)
+    if not code or not state:
+        return HTMLResponse("Missing code or state parameter", status_code=400)
+
+    pending = _provider._pending_auth.pop(state, None)
+    if not pending:
+        return HTMLResponse("Invalid or expired state", status_code=400)
+
+    mcp_params = pending["params"]
+    mcp_client_id = pending["client_id"]
+
+    # Exchange Google auth code for tokens
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": settings.google_client_id,
+                "client_secret": settings.google_client_secret,
+                "redirect_uri": f"{settings.mcp_issuer_url}/oauth/callback",
+                "grant_type": "authorization_code",
+            },
+            timeout=10.0,
+        )
+
+    if resp.status_code != 200:
+        return HTMLResponse(f"Google token exchange failed: {resp.text}", status_code=502)
+
+    google_tokens = resp.json()
+    id_token = google_tokens.get("id_token", "")
+
+    # Verify the ID token signature against Google's public JWKS before
+    # trusting any of its claims — never rely on transport alone.
+    try:
+        claims = await _verify_google_id_token(id_token)
+    except Exception:
+        return HTMLResponse("Failed to verify Google ID token", status_code=502)
+
+    email = claims.get("email", "").strip().lower()
+    if not email or not claims.get("email_verified", False):
+        return HTMLResponse("Email not verified by Google", status_code=403)
+
+    # Verify user exists in database (auto-register as reader if enabled)
+    from sqlalchemy import select
+
+    from reasons_service.db.connection import async_session
+    from reasons_service.db.models import User
+    from reasons_service.auth import _auto_register
+
+    async with async_session() as session:
+        result = await session.execute(select(User).where(User.email == email))
+        user = result.scalar_one_or_none()
         if not user:
-            return HTMLResponse(
-                "<html><body style='font-family:sans-serif;display:flex;justify-content:center;"
-                "align-items:center;height:100vh;'><div style='text-align:center'>"
-                "<h1>Access Denied</h1><p>Your account is not authorized for Reasons Service.</p>"
-                "</div></body></html>",
-                status_code=403,
-            )
+            user = await _auto_register(email, email, session)
 
-        # Issue MCP authorization code
-        from mcp.server.auth.provider import AuthorizationCode, construct_redirect_uri
-
-        mcp_code = secrets.token_urlsafe(32)
-        _provider._auth_codes[mcp_code] = AuthorizationCode(
-            code=mcp_code,
-            scopes=mcp_params.scopes or [],
-            expires_at=time.time() + 600,
-            client_id=mcp_client_id,
-            code_challenge=mcp_params.code_challenge,
-            redirect_uri=mcp_params.redirect_uri,
-            redirect_uri_provided_explicitly=mcp_params.redirect_uri_provided_explicitly,
-            resource=mcp_params.resource,
-            subject=email,
+    if not user:
+        return HTMLResponse(
+            "<html><body style='font-family:sans-serif;display:flex;justify-content:center;"
+            "align-items:center;height:100vh;'><div style='text-align:center'>"
+            "<h1>Access Denied</h1><p>Your account is not authorized for Reasons Service.</p>"
+            "</div></body></html>",
+            status_code=403,
         )
 
-        redirect_url = construct_redirect_uri(
-            str(mcp_params.redirect_uri),
-            code=mcp_code,
-            state=mcp_params.state,
-        )
-        return RedirectResponse(url=redirect_url, status_code=302)
+    # Issue MCP authorization code
+    from mcp.server.auth.provider import AuthorizationCode, construct_redirect_uri
+
+    mcp_code = secrets.token_urlsafe(32)
+    _provider._auth_codes[mcp_code] = AuthorizationCode(
+        code=mcp_code,
+        scopes=mcp_params.scopes or [],
+        expires_at=time.time() + 600,
+        client_id=mcp_client_id,
+        code_challenge=mcp_params.code_challenge,
+        redirect_uri=mcp_params.redirect_uri,
+        redirect_uri_provided_explicitly=mcp_params.redirect_uri_provided_explicitly,
+        resource=mcp_params.resource,
+        subject=email,
+    )
+
+    redirect_url = construct_redirect_uri(
+        str(mcp_params.redirect_uri),
+        code=mcp_code,
+        state=mcp_params.state,
+    )
+    return RedirectResponse(url=redirect_url, status_code=302)
+
+
+# Register the callback route only when Google OAuth is configured
+if _provider:
+    mcp.custom_route("/oauth/callback", methods=["GET"])(google_oauth_callback)
 
 
 # --- Helpers ---
