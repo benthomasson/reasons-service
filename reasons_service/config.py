@@ -67,6 +67,12 @@ class Settings(BaseModel):
     mcp_issuer_url: str = os.getenv("MCP_ISSUER_URL", "https://reasons.reasonsforge.com/mcp")
     mcp_base_url: str = os.getenv("MCP_BASE_URL", "http://localhost:8000")
     public_registration: bool = os.getenv("REASONS_PUBLIC_REGISTRATION", "false").lower() in ("true", "1", "yes")
+    # Public API caching / CDN invalidation
+    public_cache_max_age: int = int(os.getenv("REASONS_PUBLIC_CACHE_MAX_AGE", "300"))
+    # CDN purge endpoint (e.g. Cloudflare "purge_cache" API URL). Empty disables purging.
+    cdn_purge_url: str = os.getenv("REASONS_CDN_PURGE_URL", os.getenv("EXPERT_CDN_PURGE_URL", ""))
+    # Bearer token sent to the CDN purge endpoint. Required for purge requests.
+    cdn_purge_token: str = os.getenv("REASONS_CDN_PURGE_TOKEN", os.getenv("EXPERT_CDN_PURGE_TOKEN", ""))
     # Rate limiting
     rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() in ("true", "1", "yes")
     rate_limit_default: int = int(os.getenv("RATE_LIMIT_DEFAULT", "120"))

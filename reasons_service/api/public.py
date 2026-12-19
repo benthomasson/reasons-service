@@ -8,26 +8,35 @@ from __future__ import annotations
 
 import asyncio
 import html as html_mod
+import logging
 import re
 from pathlib import Path
+from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fastapi import Depends
+from reasons_service.auth import verify_auth, security
+from reasons_service.config import settings
 from reasons_service.db.connection import get_session
 from reasons_service.db.models import Entry, Domain, Source, Tenant
 from reasons_service.rms import api as rms_api
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/public/{domain_name}", tags=["public"])
 landing_router = APIRouter(prefix="/public", tags=["public"])
 
 _templates = Jinja2Templates(directory=str(Path(__file__).parent.parent / "templates"))
 
-_CACHE_MAX_AGE = 300  # 5 minutes
+
+def _cache_headers() -> dict[str, str]:
+    """Cache-Control headers for public responses (TTL configurable via settings)."""
+    return {"Cache-Control": f"public, max-age={settings.public_cache_max_age}"}
 
 
 async def _resolve_public_domain(domain_name: str, session: AsyncSession) -> Domain:
@@ -40,6 +49,31 @@ async def _resolve_public_domain(domain_name: str, session: AsyncSession) -> Dom
     if not domain_obj:
         raise HTTPException(status_code=404, detail="Domain not found")
     return domain_obj
+
+
+async def _load_belief(domain_id: UUID, node_id: str) -> tuple[dict, dict]:
+    """Load a belief detail + explanation.
+
+    Maps KeyError to 404 (unknown node) and PermissionError to 404 (node
+    hidden by access tags). Any other failure is a server error: log it and
+    return 500 so upstream caches/monitors see real failures instead of
+    silently masked 404s.
+    """
+    try:
+        detail = await asyncio.to_thread(rms_api.show_node, domain_id, node_id)
+    except (KeyError, PermissionError):
+        raise HTTPException(status_code=404, detail="Belief not found")
+    except Exception:
+        logger.exception("Failed to load belief %s for domain %s", node_id, domain_id)
+        raise HTTPException(status_code=500, detail="Failed to load belief")
+    try:
+        explanation = await asyncio.to_thread(rms_api.explain_node, domain_id, node_id)
+    except (KeyError, PermissionError):
+        raise HTTPException(status_code=404, detail="Belief not found")
+    except Exception:
+        logger.exception("Failed to explain belief %s for domain %s", node_id, domain_id)
+        raise HTTPException(status_code=500, detail="Failed to load belief")
+    return detail, explanation
 
 
 # --- Markdown to HTML renderer (ported from agentic-mind-service) ---
@@ -227,7 +261,7 @@ async def beliefs_html(domain_name: str, session: AsyncSession = Depends(get_ses
     )
     return HTMLResponse(
         html,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -253,7 +287,7 @@ async def beliefs_in_html(domain_name: str, session: AsyncSession = Depends(get_
     )
     return HTMLResponse(
         html,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -264,7 +298,7 @@ async def beliefs_in_markdown(domain_name: str, session: AsyncSession = Depends(
     return PlainTextResponse(
         md,
         media_type="text/markdown",
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -277,7 +311,7 @@ async def beliefs_in_json(domain_name: str, session: AsyncSession = Depends(get_
         n["url"] = f"{prefix}/belief/{n['id']}.json"
     return JSONResponse(
         result,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -288,7 +322,7 @@ async def beliefs_markdown(domain_name: str, session: AsyncSession = Depends(get
     return PlainTextResponse(
         md,
         media_type="text/markdown",
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -301,7 +335,7 @@ async def beliefs_json(domain_name: str, session: AsyncSession = Depends(get_ses
         n["url"] = f"{prefix}/belief/{n['id']}.json"
     return JSONResponse(
         result,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -387,15 +421,11 @@ async def get_belief_json(
     session: AsyncSession = Depends(get_session),
 ):
     domain_obj = await _resolve_public_domain(domain_name, session)
-    try:
-        detail = await asyncio.to_thread(rms_api.show_node, domain_obj.id, node_id)
-    except Exception:
-        raise HTTPException(status_code=404, detail="Belief not found")
-    explanation = await asyncio.to_thread(rms_api.explain_node, domain_obj.id, node_id)
+    detail, explanation = await _load_belief(domain_obj.id, node_id)
     detail["explanation"] = explanation
     return JSONResponse(
         detail,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -407,17 +437,13 @@ async def get_belief(
     session: AsyncSession = Depends(get_session),
 ):
     domain_obj = await _resolve_public_domain(domain_name, session)
-    try:
-        detail = await asyncio.to_thread(rms_api.show_node, domain_obj.id, node_id)
-    except Exception:
-        raise HTTPException(status_code=404, detail="Belief not found")
-    explanation = await asyncio.to_thread(rms_api.explain_node, domain_obj.id, node_id)
+    detail, explanation = await _load_belief(domain_obj.id, node_id)
 
     if format == "json":
         detail["explanation"] = explanation
         return JSONResponse(
             detail,
-            headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+            headers=_cache_headers(),
         )
 
     prefix = f"/public/{domain_name}"
@@ -430,7 +456,7 @@ async def get_belief(
     )
     return HTMLResponse(
         html,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -461,7 +487,7 @@ async def intro_json(
                 "intro": f"{prefix}/intro.json",
             },
         },
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -497,7 +523,7 @@ async def get_entry(
     )
     return HTMLResponse(
         html,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -526,7 +552,7 @@ async def get_source(
     )
     return HTMLResponse(
         html,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -542,7 +568,7 @@ async def search_beliefs(
     result = await asyncio.to_thread(rms_api.search, domain_obj.id, q, limit=limit, offset=offset)
     return JSONResponse(
         result,
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -577,7 +603,7 @@ async def deep_search(
             "belief_count": len(belief_sources),
             "source_count": len(chunk_sources),
         },
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
 
 
@@ -603,5 +629,45 @@ async def public_landing(request: Request, session: AsyncSession = Depends(get_s
     return _templates.TemplateResponse(
         request, "public/index.html",
         {"public_domains": public_domains},
-        headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
+        headers=_cache_headers(),
     )
+
+
+# --- Cache invalidation ---
+
+
+@router.post("/cache/purge")
+async def purge_public_cache(
+    domain_name: str,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    session: AsyncSession = Depends(get_session),
+):
+    """Force-invalidate cached public content for this domain.
+
+    Requires authentication (bearer API key, session, or dev mode). This is
+    the manual escape hatch when a belief state change and its automatic
+    purge need to be confirmed/replayed — e.g. after a CDN outage.
+
+    Returns 503 when no CDN purge endpoint is configured (the cache then
+    expires naturally after public_cache_max_age).
+    """
+    from reasons_service import cache as cache_mod
+
+    user = await verify_auth(request, credentials, session)
+    domain_obj = await _resolve_public_domain(domain_name, session)
+
+    if not cache_mod.purge_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Cache purge is not configured (set REASONS_CDN_PURGE_URL and REASONS_CDN_PURGE_TOKEN)",
+        )
+
+    purged = await cache_mod.purge_cache(domain_obj.id)
+    if not purged:
+        logger.error(
+            "Manual cache purge failed for domain %s (%s) requested by %s",
+            domain_obj.id, domain_name, user.identity,
+        )
+        raise HTTPException(status_code=502, detail="Cache purge request failed")
+    return {"status": "purged", "domain": domain_name}
