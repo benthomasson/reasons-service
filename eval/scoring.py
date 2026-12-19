@@ -7,10 +7,13 @@ import re
 from dataclasses import dataclass
 
 
-def extract_answer(response: str) -> str:
+def extract_answer(response: str) -> str | None:
     """Extract the answer letter from LLM response.
 
     Ported from expert-agent-builder/expert_build/exam.py.
+
+    Returns None when no answer letter can be extracted, so that a missing
+    answer is distinguishable from a wrong one.
     """
     # Look for ANSWER: line
     match = re.search(r"ANSWER:\s*(.+)", response, re.IGNORECASE)
@@ -24,7 +27,7 @@ def extract_answer(response: str) -> str:
         clean = re.sub(r"[*_`]", "", ans).strip()
         if len(clean) == 1 and clean.lower() in "abcd":
             return clean.lower()
-        return ans
+        return None
 
     # Fallback: look for a single letter on its own line
     lines = response.strip().split("\n")
@@ -33,27 +36,32 @@ def extract_answer(response: str) -> str:
         if re.match(r"^[a-d]$", line, re.IGNORECASE):
             return line.lower()
 
-    return response.strip()[:100]
+    return None
 
 
 @dataclass
 class MCScore:
     question_id: str
     expected: str
-    extracted: str
+    extracted: str | None
     correct: bool
     objective: str | None = None
 
 
 def score_mc(question: dict, response: str) -> MCScore:
-    """Score a multiple-choice question."""
+    """Score a multiple-choice question.
+
+    A response from which no answer letter can be extracted is scored as
+    incorrect *without* claiming a specific answer, so an unanswerable or
+    malformed response never masquerades as a wrong letter.
+    """
     extracted = extract_answer(response)
     expected = question["correct"].strip().lower()
     return MCScore(
         question_id=question["id"],
         expected=expected,
         extracted=extracted,
-        correct=extracted == expected,
+        correct=extracted is not None and extracted == expected,
         objective=question.get("objective"),
     )
 
