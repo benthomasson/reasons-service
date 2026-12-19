@@ -38,14 +38,21 @@ _mcp_http_app = mcp_server.streamable_http_app()
 async def lifespan(app):
     """Create SQLite tables on startup (no-op for PostgreSQL)."""
     init_db()
-    # Purge expired MCP access tokens
+    # Purge expired MCP access tokens and abandoned pending auth flows
     import time
+    from datetime import datetime, timedelta, timezone
     from sqlalchemy import delete
-    from reasons_service.db.models import McpAccessToken
+    from reasons_service.db.models import McpAccessToken, McpPendingAuth
     from reasons_service.db.connection import async_session
+    from reasons_service.mcp_auth import PENDING_AUTH_TTL
     async with async_session() as session:
         await session.execute(
             delete(McpAccessToken).where(McpAccessToken.expires_at <= int(time.time()))
+        )
+        await session.execute(
+            delete(McpPendingAuth).where(
+                McpPendingAuth.created_at <= datetime.now(timezone.utc) - PENDING_AUTH_TTL
+            )
         )
         await session.commit()
     async with mcp_server._session_manager.run():

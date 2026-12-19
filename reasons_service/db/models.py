@@ -333,6 +333,20 @@ class McpRefreshToken(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class McpPendingAuth(Base):
+    """Pending OAuth authorization state, shared across worker processes.
+
+    Written when `authorize` redirects to Google and consumed by the
+    Google OAuth callback (which may be served by a different worker)."""
+
+    __tablename__ = "mcp_pending_auth"
+
+    state = Column(String, primary_key=True)
+    client_id = Column(String, nullable=False)
+    params = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
