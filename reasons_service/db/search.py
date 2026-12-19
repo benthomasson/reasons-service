@@ -177,12 +177,22 @@ def _source_title_from_path(path: str) -> str:
     return name.strip().title()
 
 
-def quick_belief_search(domain_id: UUID, question: str, limit: int = 10) -> tuple[str, list[SourceRef]]:
+def quick_belief_search(
+    domain_id: UUID,
+    question: str,
+    limit: int = 10,
+    visible_to: list[str] | None = None,
+) -> tuple[str, list[SourceRef]]:
     """Fast belief search with IDF re-ranking.
+
+    When *visible_to* is given, beliefs whose access tags are not a subset of
+    it are filtered out (RBAC tag filter).
 
     Returns (context_string, source_refs).
     """
-    belief_rows = rms_api.search_beliefs_fts(domain_id, question, limit * 3)
+    belief_rows = rms_api.search_beliefs_fts(
+        domain_id, question, limit * 3, visible_to=visible_to
+    )
     if not belief_rows:
         return "", []
 
