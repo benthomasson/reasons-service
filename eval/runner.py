@@ -8,7 +8,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from eval.scoring import MCScore, OpenEndedScore, judge_open_ended, score_mc
-from eval.systems import ClaudeCodeDriver, DriverResponse, ExpertServiceDriver
+from eval.systems import (
+    COST_UNKNOWN,
+    ClaudeCodeDriver,
+    DriverResponse,
+    ExpertServiceDriver,
+    is_unknown_cost,
+)
 
 
 @dataclass
@@ -20,7 +26,7 @@ class QuestionResult:
     latency_seconds: float
     mc_score: MCScore | None = None
     oe_score: OpenEndedScore | None = None
-    cost_usd: float | None = None
+    cost_usd: float = COST_UNKNOWN
     num_turns: int | None = None
 
 
@@ -57,12 +63,16 @@ class SystemResults:
         )
 
         all_results = self.results
+        known_costs = [r.cost_usd for r in all_results if not is_unknown_cost(r.cost_usd)]
+        unknown_cost_count = len(all_results) - len(known_costs)
         return {
             "mc_correct": mc_correct,
             "mc_total": len(mc),
             "mc_accuracy": round(self.mc_accuracy(), 4),
             "oe_avg_normalized": round(oe_avg, 4),
             "oe_total": len(oe),
+            "total_cost_usd": round(sum(known_costs), 6),
+            "cost_unknown_count": unknown_cost_count,
             "avg_latency": round(
                 sum(r.latency_seconds for r in all_results) / len(all_results), 2
             )
@@ -160,6 +170,9 @@ async def run_evaluation(
                         raw_response=f"ERROR: {e}",
                         tool_calls=[],
                         latency_seconds=0,
+                        # The failed attempt still consumed tokens; its cost is
+                        # unknown (not zero), so the gap stays detectable.
+                        cost_usd=COST_UNKNOWN,
                     )
                 )
                 continue
@@ -178,7 +191,10 @@ async def run_evaluation(
                 except Exception as e:
                     status = f"JUDGE ERROR — {e}"
 
-            cost_str = f", ${response.cost_usd:.4f}" if response.cost_usd else ""
+            if is_unknown_cost(response.cost_usd):
+                cost_str = ", cost unknown"
+            else:
+                cost_str = f", ${response.cost_usd:.4f}"
             print(
                 f"{status} ({response.latency_seconds:.1f}s, {len(response.tool_calls)} tools{cost_str})",
                 file=sys.stderr,
@@ -203,6 +219,10 @@ async def run_evaluation(
         print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} ({s['mc_accuracy']:.0%})", file=sys.stderr)
         if s["oe_total"]:
             print(f"           OE avg={s['oe_avg_normalized']:.0%}", file=sys.stderr)
+        cost_note = f"${s['total_cost_usd']:.4f}"
+        if s["cost_unknown_count"]:
+            cost_note += f" (+{s['cost_unknown_count']} attempt(s) with unknown cost)"
+        print(f"           Total cost={cost_note}", file=sys.stderr)
         print(f"           Avg latency={s['avg_latency']}s, Avg tools={s['avg_tool_calls']}", file=sys.stderr)
 
         all_system_results[system_name] = sr
@@ -242,8 +262,9 @@ def _serialize_result(r: QuestionResult) -> dict:
         d["mc_score"] = asdict(r.mc_score)
     if r.oe_score:
         d["oe_score"] = asdict(r.oe_score)
-    if r.cost_usd is not None:
-        d["cost_usd"] = r.cost_usd
+    # Always emit cost_usd — the sentinel makes untracked spend visible
+    # instead of silently absent from the report.
+    d["cost_usd"] = r.cost_usd
     if r.num_turns is not None:
         d["num_turns"] = r.num_turns
     return d

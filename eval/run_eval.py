@@ -99,14 +99,17 @@ def main():
     print("\n" + "=" * 70)
     print("EVALUATION SUMMARY")
     print("=" * 70)
-    header = f"{'System':<30} {'MC':>10} {'OE Avg':>10} {'Latency':>10} {'Tools':>8}"
+    header = f"{'System':<30} {'MC':>10} {'OE Avg':>10} {'Latency':>10} {'Tools':>8} {'Cost':>14}"
     print(header)
-    print("-" * 70)
+    print("-" * 94)
     for name, data in results["systems"].items():
         s = data["summary"]
         mc_str = f"{s['mc_correct']}/{s['mc_total']}" if s["mc_total"] else "N/A"
         oe_str = f"{s['oe_avg_normalized']:.0%}" if s["oe_total"] else "N/A"
-        print(f"{name:<30} {mc_str:>10} {oe_str:>10} {s['avg_latency']:>8.1f}s {s['avg_tool_calls']:>8.1f}")
+        cost_str = f"${s['total_cost_usd']:.4f}"
+        if s.get("cost_unknown_count"):
+            cost_str += f"+{s['cost_unknown_count']}?"
+        print(f"{name:<30} {mc_str:>10} {oe_str:>10} {s['avg_latency']:>8.1f}s {s['avg_tool_calls']:>8.1f} {cost_str:>14}")
 
 
 if __name__ == "__main__":
