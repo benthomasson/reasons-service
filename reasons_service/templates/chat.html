@@ -151,6 +151,9 @@
   var sending = false;
 
   var fetchOpts = { credentials: 'same-origin' };
+  var STREAM_TIMEOUT_MS = 180000; // abort if no SSE chunk arrives for 3 minutes
+  var streamTimer = null;
+  var streamController = null;
 
   fetch('/api/domains', fetchOpts)
     .then(function(r) { return r.json(); })
@@ -178,6 +181,36 @@
     messagesEl.appendChild(el);
     messagesEl.scrollTop = messagesEl.scrollHeight;
     return el;
+  }
+
+  function clearStreamTimer() {
+    if (streamTimer) {
+      clearTimeout(streamTimer);
+      streamTimer = null;
+    }
+  }
+
+  function resetSendState() {
+    sending = false;
+    chatSend.disabled = false;
+    chatInput.focus();
+  }
+
+  function streamError(message) {
+    clearStreamTimer();
+    addMessage('error', escapeHtml(message));
+    resetSendState();
+  }
+
+  function armStreamTimer() {
+    // Watchdog: abort the request if no SSE chunk arrives within the window.
+    clearStreamTimer();
+    streamTimer = setTimeout(function() {
+      if (streamController) streamController.abort();
+      streamError('No data received from the server for ' +
+        Math.round(STREAM_TIMEOUT_MS / 1000) +
+        's — the request was aborted. Please try again.');
+    }, STREAM_TIMEOUT_MS);
   }
 
   domainSelect.addEventListener('change', function() {
@@ -214,28 +247,50 @@
     if (empty) empty.remove();
     messagesEl.appendChild(thinkingEl);
     var fullResponse = '';
+    var sawDone = false;
+    var finalized = false;
+
+    function finalize(warnPartial) {
+      if (finalized) return;
+      finalized = true;
+      clearStreamTimer();
+      if (fullResponse) history.push({ role: 'assistant', content: fullResponse });
+      if (warnPartial && fullResponse) {
+        addMessage('error', 'The stream ended unexpectedly before completing. The answer above may be partial.');
+      }
+      resetSendState();
+    }
+
+    streamController = new AbortController();
+
+    armStreamTimer();
 
     fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
+      signal: streamController.signal,
       body: JSON.stringify({
         message: msg,
         domain_id: currentDomain,
         history: history.slice(-10)
       })
     }).then(function(response) {
+      if (!response.ok) {
+        streamError('Request failed (' + response.status + ' ' + response.statusText + ')');
+        return;
+      }
       var reader = response.body.getReader();
       var decoder = new TextDecoder();
       var buffer = '';
 
       function read() {
         reader.read().then(function(result) {
+          // Any received chunk proves the stream is alive — restart the watchdog.
+          armStreamTimer();
+
           if (result.done) {
-            if (fullResponse) history.push({ role: 'assistant', content: fullResponse });
-            sending = false;
-            chatSend.disabled = false;
-            chatInput.focus();
+            finalize(!sawDone);
             return;
           }
           buffer += decoder.decode(result.value, { stream: true });
@@ -275,18 +330,37 @@
                 el.textContent = event.content;
                 messagesEl.appendChild(el);
               } else if (event.type === 'done') {
-                // stream complete
+                sawDone = true;
+                finalize(false);
+                // The server closes the stream after done; abort to release the
+                // connection deterministically in case it lingers.
+                if (streamController) streamController.abort();
+              } else {
+                console.warn('Unrecognized chat SSE event type:', event.type, event);
+                var el = document.createElement('div');
+                el.className = 'msg msg-status';
+                el.textContent = 'Unrecognized event: ' + (event.type || 'unknown');
+                thinkingEl.appendChild(el);
               }
-            } catch(e) {}
+            } catch(e) {
+              console.warn('Failed to parse chat SSE line:', line, e);
+            }
           });
           read();
+        }).catch(function(err) {
+          if (err && err.name === 'AbortError') return;
+          streamError('Connection error: ' + (err && err.message ? err.message : 'stream interrupted'));
         });
       }
       read();
     }).catch(function(err) {
-      addMessage('error', 'Connection error: ' + escapeHtml(err.message));
-      sending = false;
-      chatSend.disabled = false;
+      if (err && err.name === 'AbortError') {
+        // Aborted after done, or by the watchdog (which already reported) —
+        // just make sure state is clean.
+        resetSendState();
+        return;
+      }
+      streamError('Connection error: ' + (err && err.message ? err.message : 'request failed'));
     });
   });
 })();
