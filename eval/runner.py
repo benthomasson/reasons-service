@@ -22,6 +22,11 @@ class QuestionResult:
     oe_score: OpenEndedScore | None = None
     cost_usd: float | None = None
     num_turns: int | None = None
+    error: str | None = None
+
+    @property
+    def failed(self) -> bool:
+        return self.error is not None
 
 
 @dataclass
@@ -32,11 +37,11 @@ class SystemResults:
 
     @property
     def mc_results(self) -> list[QuestionResult]:
-        return [r for r in self.results if r.question_type == "mc"]
+        return [r for r in self.results if r.question_type == "mc" and not r.failed]
 
     @property
     def oe_results(self) -> list[QuestionResult]:
-        return [r for r in self.results if r.question_type == "open_ended"]
+        return [r for r in self.results if r.question_type == "open_ended" and not r.failed]
 
     def mc_accuracy(self) -> float:
         mc = self.mc_results
@@ -56,22 +61,26 @@ class SystemResults:
             else 0.0
         )
 
-        all_results = self.results
+        # Only completed (non-failed) questions count toward averages so that
+        # driver errors do not drag down latency and accuracy statistics.
+        completed = [r for r in self.results if not r.failed]
+        failed = sum(1 for r in self.results if r.failed)
         return {
             "mc_correct": mc_correct,
             "mc_total": len(mc),
             "mc_accuracy": round(self.mc_accuracy(), 4),
             "oe_avg_normalized": round(oe_avg, 4),
             "oe_total": len(oe),
+            "failed": failed,
             "avg_latency": round(
-                sum(r.latency_seconds for r in all_results) / len(all_results), 2
+                sum(r.latency_seconds for r in completed) / len(completed), 2
             )
-            if all_results
+            if completed
             else 0,
             "avg_tool_calls": round(
-                sum(len(r.tool_calls) for r in all_results) / len(all_results), 2
+                sum(len(r.tool_calls) for r in completed) / len(completed), 2
             )
-            if all_results
+            if completed
             else 0,
         }
 
@@ -160,6 +169,7 @@ async def run_evaluation(
                         raw_response=f"ERROR: {e}",
                         tool_calls=[],
                         latency_seconds=0,
+                        error=str(e),
                     )
                 )
                 continue
@@ -203,6 +213,8 @@ async def run_evaluation(
         print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} ({s['mc_accuracy']:.0%})", file=sys.stderr)
         if s["oe_total"]:
             print(f"           OE avg={s['oe_avg_normalized']:.0%}", file=sys.stderr)
+        if s["failed"]:
+            print(f"           Failed={s['failed']} (excluded from stats)", file=sys.stderr)
         print(f"           Avg latency={s['avg_latency']}s, Avg tools={s['avg_tool_calls']}", file=sys.stderr)
 
         all_system_results[system_name] = sr
@@ -246,4 +258,6 @@ def _serialize_result(r: QuestionResult) -> dict:
         d["cost_usd"] = r.cost_usd
     if r.num_turns is not None:
         d["num_turns"] = r.num_turns
+    if r.error is not None:
+        d["error"] = r.error
     return d
