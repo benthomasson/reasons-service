@@ -8,7 +8,7 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.types import INVALID_PARAMS, ErrorData
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -172,16 +172,35 @@ def _headers() -> dict[str, str]:
 
 
 def _require_scope(*scopes: str) -> None:
-    """Check that the MCP access token has at least one of the required scopes."""
+    """Check that the MCP access token has at least one of the required scopes.
+
+    Fails closed: requests without an MCP access token, or with a token that
+    carries no scopes, are rejected rather than allowed through.
+    """
     from mcp.server.auth.middleware.auth_context import get_access_token
 
     access_token = get_access_token()
     if not access_token:
-        return
+        raise McpError(
+            ErrorData(
+                code=INVALID_PARAMS,
+                message=f"Missing required scope: {' or '.join(scopes)} (no MCP access token)",
+            )
+        )
     if not access_token.scopes:
-        return
+        raise McpError(
+            ErrorData(
+                code=INVALID_PARAMS,
+                message=f"Missing required scope: {' or '.join(scopes)} (token has no scopes)",
+            )
+        )
     if not any(s in access_token.scopes for s in scopes):
-        raise McpError(INVALID_PARAMS, f"Missing required scope: {' or '.join(scopes)}")
+        raise McpError(
+            ErrorData(
+                code=INVALID_PARAMS,
+                message=f"Missing required scope: {' or '.join(scopes)}",
+            )
+        )
 
 
 async def _resolve(domain: str) -> str:
