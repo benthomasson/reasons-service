@@ -428,8 +428,12 @@ async def verify_auth_or_public(
     if domain_id:
         from uuid import UUID
         from reasons_service.db.models import Domain
+        try:
+            parsed_domain_id = UUID(str(domain_id))
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Domain not found")
         result = await session.execute(
-            select(Domain.public).where(Domain.id == UUID(str(domain_id)))
+            select(Domain.public).where(Domain.id == parsed_domain_id)
         )
         row = result.first()
         if row and row.public:
