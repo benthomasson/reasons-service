@@ -1,4 +1,4 @@
-"""Build embeddings for a domain's entries, claims, and sources."""
+"""Build embeddings for a domain's entries, beliefs, and sources."""
 
 import argparse
 import sys
@@ -23,7 +23,7 @@ def main():
     print(
         f"Embedded {counts['entries']} entries, "
         f"{counts['sources']} sources, "
-        f"{counts['claims']} claims"
+        f"{counts['beliefs']} beliefs"
     )
 
 
