@@ -190,6 +190,25 @@ def generate_report(results: dict) -> str:
             lines.append("No tool calls recorded.")
         lines.append("")
 
+    # Failures: distinguish transport/judge errors from wrong answers
+    failure_lines = []
+    for name in system_names:
+        for r in systems[name]["results"]:
+            if r.get("failure_mode"):
+                failure_lines.append(
+                    f"- **{r['question_id']}** ({name}): {r['failure_mode']} — {r.get('error', 'unknown error')}"
+                )
+    if failure_lines:
+        lines.extend(["## Failures", ""])
+        lines.extend(
+            [
+                "These questions could not be measured (they are not wrong answers):",
+                "",
+            ]
+        )
+        lines.extend(failure_lines)
+        lines.append("")
+
     # Wrong answers detail
     lines.extend(["## Wrong MC Answers", ""])
     has_wrong = False

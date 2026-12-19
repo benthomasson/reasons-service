@@ -7,6 +7,14 @@ import re
 from dataclasses import dataclass
 
 
+class JudgeError(Exception):
+    """Raised when the LLM judge's output cannot be parsed into scores.
+
+    Distinguishes an eval-infrastructure failure from a genuinely
+    low-scoring (zero) answer.
+    """
+
+
 def extract_answer(response: str) -> str:
     """Extract the answer letter from LLM response.
 
@@ -129,20 +137,32 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
 
     # Parse scores
     justifications = {}
+    parsed = {}
 
-    def parse_dim(name: str, max_val: int) -> int:
+    def parse_dim(name: str, max_val: int) -> int | None:
         m = re.search(rf"{name}:\s*(\d+)/{max_val}", judge_text, re.IGNORECASE)
-        if m:
-            # Capture justification
-            full = re.search(rf"{name}:\s*\d+/{max_val}\s*[—-]\s*(.+)", judge_text, re.IGNORECASE)
-            if full:
-                justifications[name.lower()] = full.group(1).strip()
-            return min(int(m.group(1)), max_val)
-        return 0
+        if not m:
+            return None
+        # Capture justification
+        full = re.search(rf"{name}:\s*\d+/{max_val}\s*[—-]\s*(.+)", judge_text, re.IGNORECASE)
+        if full:
+            justifications[name.lower()] = full.group(1).strip()
+        return min(int(m.group(1)), max_val)
 
-    correctness = parse_dim("CORRECTNESS", max_score)
-    completeness = parse_dim("COMPLETENESS", max_score)
-    citation = parse_dim("CITATION_QUALITY", 3)
+    parsed["CORRECTNESS"] = parse_dim("CORRECTNESS", max_score)
+    parsed["COMPLETENESS"] = parse_dim("COMPLETENESS", max_score)
+    parsed["CITATION_QUALITY"] = parse_dim("CITATION_QUALITY", 3)
+
+    missing = [name for name, value in parsed.items() if value is None]
+    if missing:
+        raise JudgeError(
+            f"Could not parse {', '.join(missing)} from judge output: "
+            f"{judge_text.strip()[:200]!r}"
+        )
+
+    correctness = parsed["CORRECTNESS"]
+    completeness = parsed["COMPLETENESS"]
+    citation = parsed["CITATION_QUALITY"]
 
     return OpenEndedScore(
         question_id=question["id"],

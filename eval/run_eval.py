@@ -107,6 +107,13 @@ def main():
         mc_str = f"{s['mc_correct']}/{s['mc_total']}" if s["mc_total"] else "N/A"
         oe_str = f"{s['oe_avg_normalized']:.0%}" if s["oe_total"] else "N/A"
         print(f"{name:<30} {mc_str:>10} {oe_str:>10} {s['avg_latency']:>8.1f}s {s['avg_tool_calls']:>8.1f}")
+        errors = s.get("transport_errors", 0) + s.get("judge_errors", 0)
+        if errors:
+            print(
+                f"{'':<30} WARNING: {errors} errored question(s) "
+                f"({s.get('transport_errors', 0)} transport, {s.get('judge_errors', 0)} judge) "
+                "excluded from scores — these are failures, not wrong answers."
+            )
 
 
 if __name__ == "__main__":

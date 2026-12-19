@@ -1,14 +1,54 @@
 """Evaluation runner — orchestrates questions across systems."""
 
+import asyncio
 import json
 import sys
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from eval.scoring import MCScore, OpenEndedScore, judge_open_ended, score_mc
+from eval.scoring import (
+    MCScore,
+    OpenEndedScore,
+    judge_open_ended,
+    score_mc,
+)
 from eval.systems import ClaudeCodeDriver, DriverResponse, ExpertServiceDriver
+
+# Retry policy for transient failures (transport errors, judge parse errors).
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 2.0
+TRANSPORT_ERROR = "transport_error"
+JUDGE_ERROR = "judge_error"
+
+
+async def _backoff_sleep(attempt: int) -> None:
+    """Sleep before retrying attempt `attempt` (1-based retry number).
+
+    Exponential backoff: 2s, 4s, ... Separated out so tests can patch it.
+    """
+    await asyncio.sleep(BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
+
+
+async def with_retry(coro_factory, attempts: int = MAX_ATTEMPTS):
+    """Call `coro_factory()` up to `attempts` times with backoff.
+
+    Returns the first successful result. Raises the last exception if every
+    attempt fails.
+    """
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await coro_factory()
+        except Exception as e:
+            last_exc = e
+            if attempt < attempts:
+                print(
+                    f"attempt {attempt}/{attempts} failed ({e}); retrying...",
+                    file=sys.stderr,
+                )
+                await _backoff_sleep(attempt)
+    raise last_exc
 
 
 @dataclass
@@ -22,6 +62,8 @@ class QuestionResult:
     oe_score: OpenEndedScore | None = None
     cost_usd: float | None = None
     num_turns: int | None = None
+    error: str | None = None
+    failure_mode: str | None = None
 
 
 @dataclass
@@ -57,12 +99,16 @@ class SystemResults:
         )
 
         all_results = self.results
+        transport_errors = sum(1 for r in self.results if r.failure_mode == TRANSPORT_ERROR)
+        judge_errors = sum(1 for r in self.results if r.failure_mode == JUDGE_ERROR)
         return {
             "mc_correct": mc_correct,
             "mc_total": len(mc),
             "mc_accuracy": round(self.mc_accuracy(), 4),
             "oe_avg_normalized": round(oe_avg, 4),
             "oe_total": len(oe),
+            "transport_errors": transport_errors,
+            "judge_errors": judge_errors,
             "avg_latency": round(
                 sum(r.latency_seconds for r in all_results) / len(all_results), 2
             )
@@ -149,17 +195,25 @@ async def run_evaluation(
 
             print(f"  [{i}/{total}] {q['id']}: ", end="", file=sys.stderr, flush=True)
 
+            response = None
+            transport_error = None
             try:
-                response = await driver.ask(q_text)
+                response = await with_retry(lambda: driver.ask(q_text))
             except Exception as e:
-                print(f"ERROR — {e}", file=sys.stderr)
+                transport_error = str(e)
+
+            if response is None:
+                # Transport failure: record it as an error, not a wrong answer.
+                print(f"TRANSPORT ERROR — {transport_error}", file=sys.stderr)
                 sr.results.append(
                     QuestionResult(
                         question_id=q["id"],
                         question_type=q_type,
-                        raw_response=f"ERROR: {e}",
+                        raw_response="",
                         tool_calls=[],
                         latency_seconds=0,
+                        error=transport_error,
+                        failure_mode=TRANSPORT_ERROR,
                     )
                 )
                 continue
@@ -167,15 +221,19 @@ async def run_evaluation(
             # Score
             mc_score = None
             oe_score = None
+            judge_error = None
 
             if q_type == "mc":
                 mc_score = score_mc(q, response.text)
                 status = "CORRECT" if mc_score.correct else f"WRONG (got={mc_score.extracted}, expected={mc_score.expected})"
             else:
                 try:
-                    oe_score = await judge_open_ended(q, response.text)
+                    oe_score = await with_retry(lambda: judge_open_ended(q, response.text))
                     status = f"score={oe_score.total}/{oe_score.total_max}"
                 except Exception as e:
+                    # Eval-infrastructure failure: record it distinctly from a
+                    # genuine zero score.
+                    judge_error = str(e)
                     status = f"JUDGE ERROR — {e}"
 
             cost_str = f", ${response.cost_usd:.4f}" if response.cost_usd else ""
@@ -195,6 +253,8 @@ async def run_evaluation(
                     oe_score=oe_score,
                     cost_usd=response.cost_usd,
                     num_turns=response.num_turns,
+                    error=judge_error,
+                    failure_mode=JUDGE_ERROR if judge_error else None,
                 )
             )
 
@@ -204,6 +264,13 @@ async def run_evaluation(
         if s["oe_total"]:
             print(f"           OE avg={s['oe_avg_normalized']:.0%}", file=sys.stderr)
         print(f"           Avg latency={s['avg_latency']}s, Avg tools={s['avg_tool_calls']}", file=sys.stderr)
+        if s["transport_errors"] or s["judge_errors"]:
+            print(
+                f"  WARNING: {s['transport_errors']} transport error(s) and "
+                f"{s['judge_errors']} judge error(s) — these are excluded from "
+                "the scores above and are not wrong answers.",
+                file=sys.stderr,
+            )
 
         all_system_results[system_name] = sr
 
@@ -246,4 +313,8 @@ def _serialize_result(r: QuestionResult) -> dict:
         d["cost_usd"] = r.cost_usd
     if r.num_turns is not None:
         d["num_turns"] = r.num_turns
+    if r.error is not None:
+        d["error"] = r.error
+    if r.failure_mode is not None:
+        d["failure_mode"] = r.failure_mode
     return d
