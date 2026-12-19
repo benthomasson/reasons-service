@@ -131,8 +131,24 @@ def _build_or_tsquery(question: str) -> str:
 def _compute_idf(session, domain_id: str, terms: list[str],
                  table: str, text_col: str = "text",
                  extra_where: str = "") -> dict[str, float]:
-    if settings.db_backend == "sqlite":
+    """Compute per-term IDF over a table scoped to one domain.
+
+    PostgreSQL: ``table`` lives in the shared database and is filtered by
+    ``domain_id``; matching uses tsvector/tsquery.
+    SQLite: beliefs live in the per-domain reasons_lib database (``nodes``
+    table), which the caller signals by passing ``table="nodes"`` — the
+    session is bypassed and the domain's ``reasons.db`` file is queried
+    directly. Other tables (e.g. ``source_chunks``) live in the application's
+    SQLite database and are queried through the session with LIKE matching.
+    """
+    if not terms:
         return {}
+    if settings.db_backend == "sqlite":
+        if table == "nodes":
+            return _compute_idf_sqlite_nodes(domain_id, terms,
+                                             extra_where=extra_where)
+        return _compute_idf_sqlite(session, domain_id, terms, table,
+                                   text_col=text_col, extra_where=extra_where)
     where = f"WHERE domain_id = :pid {extra_where}"
     total = session.execute(
         sa_text(f"SELECT count(*) FROM {table} {where}"),
@@ -151,6 +167,69 @@ def _compute_idf(session, domain_id: str, terms: list[str],
             {"pid": domain_id, "term": term},
         ).scalar() or 0
         idfs[term] = math.log((total + 1) / (df + 1))
+    return idfs
+
+
+def _compute_idf_sqlite(session, domain_id: str, terms: list[str],
+                        table: str, text_col: str = "text",
+                        extra_where: str = "") -> dict[str, float]:
+    """IDF for tables in the application's SQLite database (no tsvector)."""
+    where = f"WHERE domain_id = :pid {extra_where}"
+    total = session.execute(
+        sa_text(f"SELECT count(*) FROM {table} {where}"),
+        {"pid": domain_id},
+    ).scalar() or 0
+    if total == 0:
+        return {}
+    idfs = {}
+    for term in terms:
+        df = session.execute(
+            sa_text(
+                f"SELECT count(*) FROM {table} "
+                f"{where} "
+                f"AND lower({text_col}) LIKE :pattern"
+            ),
+            {"pid": domain_id, "pattern": f"%{term}%"},
+        ).scalar() or 0
+        idfs[term] = math.log((total + 1) / (df + 1))
+    return idfs
+
+
+def _compute_idf_sqlite_nodes(domain_id: str, terms: list[str],
+                              extra_where: str = "") -> dict[str, float]:
+    """IDF for beliefs in the per-domain reasons_lib SQLite database.
+
+    ``domain_id`` is the UUID object/string; the database lives at
+    ``<data_dir>/<domain_id>/reasons.db`` (see rms_api._db_path).
+    """
+    import sqlite3
+    from pathlib import Path
+
+    db = Path(str(settings.data_dir)) / str(domain_id) / "reasons.db"
+    if not db.exists():
+        return {}
+    # The nodes table has no domain_id column — it is already domain-scoped.
+    clause = extra_where.strip()
+    if clause.upper().startswith("AND"):
+        clause = clause[3:].strip()
+    where = f"WHERE {clause}" if clause else ""
+    conn = sqlite3.connect(str(db))
+    try:
+        total = conn.execute(f"SELECT count(*) FROM nodes {where}").fetchone()[0]
+        if not total:
+            return {}
+        idfs = {}
+        for term in terms:
+            df = conn.execute(
+                f"SELECT count(*) FROM nodes {where} "
+                f"{'AND' if where else 'WHERE'} lower(text) LIKE ?",
+                (f"%{term}%",),
+            ).fetchone()[0]
+            idfs[term] = math.log((total + 1) / (df + 1))
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
     return idfs
 
 
@@ -186,14 +265,18 @@ def quick_belief_search(domain_id: UUID, question: str, limit: int = 10) -> tupl
     if not belief_rows:
         return "", []
 
-    if settings.db_backend == "postgresql":
-        terms = _get_terms(question)
-        pid = str(domain_id)
+    terms = _get_terms(question)
+    if settings.db_backend == "sqlite":
+        # Beliefs live in the per-domain reasons_lib database, not the
+        # application database, so compute IDF from that file directly.
+        idfs = _compute_idf_sqlite_nodes(domain_id, terms,
+                                         extra_where="AND truth_value = 'IN'")
+    else:
         with get_sync_session() as session:
-            idfs = _compute_idf(session, pid, terms, "rms_nodes",
+            idfs = _compute_idf(session, str(domain_id), terms, "rms_nodes",
                                 extra_where="AND truth_value = 'IN'")
-        if idfs:
-            belief_rows = sorted(belief_rows, key=lambda r: _idf_score(r["text"], idfs), reverse=True)
+    if idfs:
+        belief_rows = sorted(belief_rows, key=lambda r: _idf_score(r["text"], idfs), reverse=True)
 
     belief_rows = belief_rows[:limit]
     parts = []
@@ -249,6 +332,9 @@ def search_source_chunks(domain_id: UUID, query: str, limit: int = 10) -> tuple[
     if settings.db_backend == "sqlite":
         fts5_query = " OR ".join(f'"{t}"' for t in terms)
         with get_sync_session() as session:
+            # IDF re-ranking (BM25 approximation) runs on SQLite too, so dev
+            # mode matches PostgreSQL search quality.
+            idfs = _compute_idf(session, pid, terms, "source_chunks")
             try:
                 rows = session.execute(
                     sa_text(
