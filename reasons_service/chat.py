@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from uuid import UUID
 
@@ -109,6 +110,108 @@ class ChatRequest(BaseModel):
     persona_id: str | None = None
     conversation_id: str | None = None
     history: list[dict] | None = None
+
+
+# History is client-supplied, so it is untrusted context. Retain only the last
+# MAX_HISTORY_MESSAGES entries, bound each entry's content, and revalidate any
+# belief IDs cited in it against the *current* belief state for the request's
+# domain scope (and the requesting user's visible tags).
+MAX_HISTORY_MESSAGES = 10
+MAX_HISTORY_MESSAGE_CHARS = 4000
+
+# Citations use the bracketed belief-id convention (e.g. `[some-belief-id]`).
+# Tokens must look like belief IDs (id characters, 3+ chars) so that compact
+# truth markers such as `[IN]`/`[UNKNOWN]` and single-character refs pass
+# through untouched.
+_CITATION_RE = re.compile(r"\[([A-Za-z0-9][A-Za-z0-9\-_:.]{2,})\]")
+# Truth-value markers from the compact search format are not belief IDs.
+_NON_CITATION_TOKENS = frozenset({"IN", "OUT", "UNKNOWN", "AMBIGUOUS", "UNDECIDED"})
+
+_UNAVAILABLE_CITATION = "[unavailable]"
+
+
+def _is_currently_visible_belief(
+    belief_id: str,
+    domain_ids: list[UUID],
+    visible_to: list[str] | None,
+    cache: dict[str, bool],
+) -> bool:
+    """True if *belief_id* is currently a visible (IN, tag-allowed) belief."""
+    if belief_id in cache:
+        return cache[belief_id]
+    visible = False
+    for did in domain_ids:
+        try:
+            result = rms_api.show_node(did, belief_id, visible_to=visible_to)
+        except Exception:
+            # Fail closed: a lookup that errors out cannot demonstrate that
+            # the cited belief is still currently believed.
+            continue
+        if isinstance(result, dict) and result.get("id"):
+            visible = True
+            break
+    cache[belief_id] = visible
+    return visible
+
+
+def _revalidate_history_content(
+    content: str,
+    domain_ids: list[UUID],
+    visible_to: list[str] | None,
+    cache: dict[str, bool],
+) -> str:
+    """Revalidate client-supplied message content against current belief state.
+
+    Any `[belief-id]` citation whose belief is not currently visible (retracted,
+    gated by access tags, or unknown to the domain) is replaced with a
+    placeholder so stale belief state cannot be replayed into the model as if
+    it were still fact.
+    """
+    revalidated = []
+    last_end = 0
+    for match in _CITATION_RE.finditer(content):
+        cited = match.group(1)
+        if cited in _NON_CITATION_TOKENS:
+            continue
+        if _is_currently_visible_belief(cited, domain_ids, visible_to, cache):
+            continue
+        revalidated.append(content[last_end:match.start()])
+        revalidated.append(_UNAVAILABLE_CITATION)
+        last_end = match.end()
+    revalidated.append(content[last_end:])
+    return "".join(revalidated)
+
+
+def _revalidate_history(
+    history: list[dict] | None,
+    domain_ids: list[UUID],
+    visible_to: list[str] | None,
+) -> list[dict]:
+    """Return a sanitized copy of the last 10 client history entries.
+
+    - drops entries whose role is not `user` or `assistant`
+    - coerces content to a bounded string (non-strings become empty)
+    - re-cites every bracketed belief citation against current belief state
+    """
+    if not history:
+        return []
+    cache: dict[str, bool] = {}
+    cleaned = []
+    for h in history[-MAX_HISTORY_MESSAGES:]:
+        if not isinstance(h, dict):
+            continue
+        role = h.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = h.get("content", "")
+        if not isinstance(content, str):
+            content = ""
+        content = content[:MAX_HISTORY_MESSAGE_CHARS]
+        cleaned.append({
+            "role": role,
+            "content": _revalidate_history_content(content, domain_ids, visible_to, cache),
+        })
+    return cleaned
 
 
 def _execute_tool(tool_name: str, args: dict, domain_ids: list[UUID], visible_to: list[str] | None) -> str:
@@ -259,12 +362,7 @@ async def _chat_stream(req: ChatRequest, user: UserInfo, conversation_id: UUID |
 
     system_prompt = (persona.system_prompt if persona and persona.system_prompt else SYSTEM_PROMPT)
     messages = [{"role": "system", "content": system_prompt}]
-    if req.history:
-        for h in req.history[-10:]:
-            role = h.get("role", "user")
-            if role not in ("user", "assistant"):
-                continue
-            messages.append({"role": role, "content": h.get("content", "")})
+    messages.extend(_revalidate_history(req.history, domain_ids, user.visible_tags))
     messages.append({"role": "user", "content": req.message})
 
     yield f"data: {json.dumps({'type': 'status', 'content': 'Thinking...'})}\n\n"
