@@ -1,5 +1,6 @@
 """Evaluation runner — orchestrates questions across systems."""
 
+import asyncio
 import json
 import sys
 import time
@@ -22,6 +23,8 @@ class QuestionResult:
     oe_score: OpenEndedScore | None = None
     cost_usd: float | None = None
     num_turns: int | None = None
+    error: str | None = None
+    attempts: int = 1
 
 
 @dataclass
@@ -38,16 +41,37 @@ class SystemResults:
     def oe_results(self) -> list[QuestionResult]:
         return [r for r in self.results if r.question_type == "open_ended"]
 
+    @property
+    def scored_mc_results(self) -> list[QuestionResult]:
+        """MC results that actually received a score (i.e. the ask succeeded)."""
+        return [r for r in self.mc_results if r.mc_score is not None]
+
+    @property
+    def errors(self) -> list[QuestionResult]:
+        return [r for r in self.results if r.error is not None]
+
     def mc_accuracy(self) -> float:
-        mc = self.mc_results
-        if not mc:
+        """Correct rate over *scored* MC results only.
+
+        Questions whose transport failed (no score) or from which no answer
+        could be extracted are not counted as wrong answers in the numerator,
+        and failed asks are excluded from the denominator so a broken run is
+        not reported as poor accuracy.
+        """
+        scored = self.scored_mc_results
+        if not scored:
             return 0.0
-        return sum(1 for r in mc if r.mc_score and r.mc_score.correct) / len(mc)
+        return sum(1 for r in scored if r.mc_score.correct) / len(scored)
 
     def summary(self) -> dict:
         mc = self.mc_results
         oe = self.oe_results
-        mc_correct = sum(1 for r in mc if r.mc_score and r.mc_score.correct)
+        scored_mc = self.scored_mc_results
+        mc_correct = sum(1 for r in scored_mc if r.mc_score.correct)
+        # Responses that arrived but yielded no extractable answer letter.
+        mc_unanswered = sum(1 for r in scored_mc if r.mc_score.extracted is None)
+        # Asks that failed entirely and were therefore never scored.
+        mc_failed = len(mc) - len(scored_mc)
 
         oe_scores = [r.oe_score for r in oe if r.oe_score]
         oe_avg = (
@@ -56,24 +80,56 @@ class SystemResults:
             else 0.0
         )
 
-        all_results = self.results
+        # Latency/tool statistics are only meaningful over successful asks.
+        answered = [r for r in self.results if r.error is None]
         return {
             "mc_correct": mc_correct,
-            "mc_total": len(mc),
+            "mc_total": len(scored_mc),
+            "mc_unanswered": mc_unanswered,
+            "mc_failed": mc_failed,
             "mc_accuracy": round(self.mc_accuracy(), 4),
             "oe_avg_normalized": round(oe_avg, 4),
-            "oe_total": len(oe),
+            "oe_total": len(oe_scores),
+            "errors": len(self.errors),
             "avg_latency": round(
-                sum(r.latency_seconds for r in all_results) / len(all_results), 2
+                sum(r.latency_seconds for r in answered) / len(answered), 2
             )
-            if all_results
+            if answered
             else 0,
             "avg_tool_calls": round(
-                sum(len(r.tool_calls) for r in all_results) / len(all_results), 2
+                sum(len(r.tool_calls) for r in answered) / len(answered), 2
             )
-            if all_results
+            if answered
             else 0,
         }
+
+
+# Transport-level failures (timeouts, connection errors, non-2xx responses) are
+# retried; a low score on a successful response is never retried.
+MAX_ASK_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 2.0
+
+
+async def ask_with_retry(
+    driver, question: str, max_attempts: int = MAX_ASK_ATTEMPTS
+) -> tuple[DriverResponse | None, str | None]:
+    """Ask a driver a question, retrying transport failures.
+
+    Returns (response, error) — exactly one of the two is non-None.
+    """
+    last_error: str | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await driver.ask(question), None
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+            if attempt < max_attempts:
+                print(
+                    f"attempt {attempt}/{max_attempts} failed ({last_error}), retrying",
+                    file=sys.stderr,
+                )
+                await asyncio.sleep(RETRY_BACKOFF_SECONDS * attempt)
+    return None, last_error
 
 
 def load_questions(mc_path: Path | None, oe_path: Path | None) -> list[dict]:
@@ -149,17 +205,21 @@ async def run_evaluation(
 
             print(f"  [{i}/{total}] {q['id']}: ", end="", file=sys.stderr, flush=True)
 
-            try:
-                response = await driver.ask(q_text)
-            except Exception as e:
-                print(f"ERROR — {e}", file=sys.stderr)
+            response, error = await ask_with_retry(driver, q_text)
+
+            if response is None:
+                # Transport failure: recorded out-of-band so it can never be
+                # confused with a wrong answer downstream.
+                print(f"ERROR after {MAX_ASK_ATTEMPTS} attempts — {error}", file=sys.stderr)
                 sr.results.append(
                     QuestionResult(
                         question_id=q["id"],
                         question_type=q_type,
-                        raw_response=f"ERROR: {e}",
+                        raw_response="",
                         tool_calls=[],
                         latency_seconds=0,
+                        error=error,
+                        attempts=MAX_ASK_ATTEMPTS,
                     )
                 )
                 continue
@@ -170,7 +230,12 @@ async def run_evaluation(
 
             if q_type == "mc":
                 mc_score = score_mc(q, response.text)
-                status = "CORRECT" if mc_score.correct else f"WRONG (got={mc_score.extracted}, expected={mc_score.expected})"
+                if mc_score.correct:
+                    status = "CORRECT"
+                elif mc_score.extracted is None:
+                    status = "NO ANSWER (nothing extractable)"
+                else:
+                    status = f"WRONG (got={mc_score.extracted}, expected={mc_score.expected})"
             else:
                 try:
                     oe_score = await judge_open_ended(q, response.text)
@@ -201,8 +266,14 @@ async def run_evaluation(
         # Print system summary
         s = sr.summary()
         print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} ({s['mc_accuracy']:.0%})", file=sys.stderr)
+        if s["mc_unanswered"]:
+            print(f"           MC unanswered={s['mc_unanswered']}", file=sys.stderr)
+        if s["mc_failed"]:
+            print(f"           MC failed asks={s['mc_failed']}", file=sys.stderr)
         if s["oe_total"]:
             print(f"           OE avg={s['oe_avg_normalized']:.0%}", file=sys.stderr)
+        if s["errors"]:
+            print(f"           Errors={s['errors']}", file=sys.stderr)
         print(f"           Avg latency={s['avg_latency']}s, Avg tools={s['avg_tool_calls']}", file=sys.stderr)
 
         all_system_results[system_name] = sr
@@ -238,6 +309,9 @@ def _serialize_result(r: QuestionResult) -> dict:
         "tool_calls": r.tool_calls,
         "latency_seconds": round(r.latency_seconds, 2),
     }
+    if r.error is not None:
+        d["error"] = r.error
+        d["attempts"] = r.attempts
     if r.mc_score:
         d["mc_score"] = asdict(r.mc_score)
     if r.oe_score:

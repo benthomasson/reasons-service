@@ -58,6 +58,22 @@ def generate_report(results: dict) -> str:
         row += f" {s['avg_latency']:.1f}s |"
     lines.append(row)
 
+    # Error row — a failed ask must never be conflated with a wrong answer.
+    row = "| Failed Asks |"
+    any_errors = False
+    for name in system_names:
+        s = systems[name]["summary"]
+        errors = s.get("errors", 0)
+        if errors:
+            any_errors = True
+        row += f" {errors} |"
+    lines.append(row)
+    if any_errors:
+        print(
+            "WARNING: some questions could not be asked at all; see the Errors section.",
+            file=sys.stderr,
+        )
+
     # Tool calls row
     row = "| Avg Tool Calls |"
     for name in system_names:
@@ -197,13 +213,30 @@ def generate_report(results: dict) -> str:
         for r in systems[name]["results"]:
             if r["question_type"] == "mc" and "mc_score" in r and not r["mc_score"]["correct"]:
                 has_wrong = True
+                got = r["mc_score"]["extracted"]
+                got_str = got if got is not None else "(no answer extractable)"
                 lines.append(
                     f"- **{r['question_id']}** ({name}): "
                     f"expected={r['mc_score']['expected']}, "
-                    f"got={r['mc_score']['extracted']}"
+                    f"got={got_str}"
                 )
     if not has_wrong:
         lines.append("All systems answered all MC questions correctly.")
+    lines.append("")
+
+    # Errors detail — transport failures, kept out of the accuracy numbers above
+    lines.extend(["## Errors", ""])
+    has_errors = False
+    for name in system_names:
+        for r in systems[name]["results"]:
+            if r.get("error"):
+                has_errors = True
+                lines.append(
+                    f"- **{r['question_id']}** ({name}): {r['error']} "
+                    f"(attempts={r.get('attempts', 1)})"
+                )
+    if not has_errors:
+        lines.append("No transport failures — every question was successfully asked.")
     lines.append("")
 
     return "\n".join(lines)
