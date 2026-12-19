@@ -402,6 +402,17 @@ class TestPublicProjectAccess:
             resp = client.get("/api/domains/00000000-0000-0000-0000-000000000099/data")
         assert resp.status_code == 401
 
+    def test_malformed_domain_id_returns_404_not_500(self):
+        """A non-UUID domain_id in the public fallback yields 404, not a 500."""
+        app = self._make_public_app(None)
+        client = TestClient(app)
+        with patch("reasons_service.auth.settings") as mock_settings:
+            mock_settings.api_key = ""
+            mock_settings.google_client_id = "set"
+            resp = client.get("/api/domains/not-a-uuid/data")
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Domain not found"
+
     def test_public_project_with_api_key_preserves_identity(self):
         """Authenticated users on public projects keep their real identity."""
         app = self._make_public_app(True)
