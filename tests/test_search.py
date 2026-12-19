@@ -1,6 +1,6 @@
 """Tests for the FTS abstraction layer (reasons_service.db.search)."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -10,6 +10,7 @@ from reasons_service.db.search import (
     _validate_text_expr,
     fts_clause,
     plainto_fts_clause,
+    semantic_search,
 )
 
 
@@ -184,3 +185,108 @@ class TestPlaintoFtsClausePostgreSQL:
         mock_settings.db_backend = "postgresql"
         _, order, _ = plainto_fts_clause("text", "test")
         assert order == ""
+
+
+# --- semantic_search (pgvector cosine distance) ---
+
+
+class _FakeRow:
+    def __init__(self, source_table, source_id, label, distance):
+        self.source_table = source_table
+        self.source_id = source_id
+        self.label = label
+        self.distance = distance
+
+
+@patch("reasons_service.db.search.settings")
+class TestSemanticSearch:
+    DOMAIN_ID = "00000000-0000-0000-0000-000000000001"
+    VECTOR = [0.1, 0.2, 0.3]
+
+    def _fake_session_ctx(self, rows=None, side_effect=None):
+        fake_session = MagicMock()
+        fake_result = MagicMock()
+        fake_result.all.return_value = rows or []
+        fake_session.execute.return_value = fake_result
+        if side_effect is not None:
+            fake_session.execute.side_effect = side_effect
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_session
+        fake_ctx.__exit__.return_value = False
+        return fake_ctx, fake_session
+
+    def test_sql_uses_pgvector_cosine_distance_operator(self, mock_settings):
+        """The generated query must use <=> and ORDER BY distance."""
+        import reasons_service.db.search as search_mod
+
+        mock_settings.db_backend = "postgresql"
+        fake_ctx, fake_session = self._fake_session_ctx(rows=[])
+
+        with patch.object(search_mod, "get_sync_session", return_value=fake_ctx), \
+             patch.object(search_mod, "_embed_query", return_value=self.VECTOR):
+            search_mod.semantic_search(self.DOMAIN_ID, "pipeline risks")
+
+        sql = str(fake_session.execute.call_args[0][0])
+        assert "embedding <=> :qv::vector" in sql
+        assert "ORDER BY embedding <=> :qv::vector" in sql
+        assert ":pid" in sql
+        assert ":lim" in sql
+
+    def test_returns_rows_as_dicts_ordered_by_distance(self, mock_settings):
+        import reasons_service.db.search as search_mod
+
+        mock_settings.db_backend = "postgresql"
+        rows = [
+            _FakeRow("beliefs", "dom:belief-a", "Belief A", 0.12),
+            _FakeRow("sources", "dom/source-b", "Source B", 0.45),
+        ]
+        fake_ctx, fake_session = self._fake_session_ctx(rows=rows)
+
+        with patch.object(search_mod, "get_sync_session", return_value=fake_ctx), \
+             patch.object(search_mod, "_embed_query", return_value=self.VECTOR):
+            results = search_mod.semantic_search(self.DOMAIN_ID, "query", limit=5)
+
+        assert results == [
+            {"source_table": "beliefs", "source_id": "dom:belief-a",
+             "label": "Belief A", "distance": 0.12},
+            {"source_table": "sources", "source_id": "dom/source-b",
+             "label": "Source B", "distance": 0.45},
+        ]
+        params = fake_session.execute.call_args[0][1]
+        assert params["lim"] == 5
+        assert params["pid"] == self.DOMAIN_ID
+        assert params["qv"] == str(self.VECTOR)
+
+    def test_sqlite_returns_empty_list(self, mock_settings):
+        mock_settings.db_backend = "sqlite"
+        assert semantic_search(self.DOMAIN_ID, "query") == []
+
+    def test_missing_pgvector_returns_empty_list(self, mock_settings):
+        """Embedding is None when pgvector is not installed."""
+        import reasons_service.db.models as models_mod
+
+        mock_settings.db_backend = "postgresql"
+        with patch.object(models_mod, "Embedding", None):
+            assert semantic_search(self.DOMAIN_ID, "query") == []
+
+    def test_embed_failure_returns_empty_list(self, mock_settings):
+        """If embedding generation fails the search degrades gracefully."""
+        import reasons_service.db.search as search_mod
+
+        mock_settings.db_backend = "postgresql"
+        fake_ctx, _ = self._fake_session_ctx()
+        with patch.object(search_mod, "get_sync_session", return_value=fake_ctx), \
+             patch.object(search_mod, "_embed_query",
+                          side_effect=RuntimeError("model unavailable")):
+            assert search_mod.semantic_search(self.DOMAIN_ID, "query") == []
+
+    def test_query_failure_returns_empty_list(self, mock_settings):
+        """A missing embeddings table must not break the search."""
+        import reasons_service.db.search as search_mod
+
+        mock_settings.db_backend = "postgresql"
+        fake_ctx, _ = self._fake_session_ctx(
+            side_effect=Exception("relation does not exist"))
+        with patch.object(search_mod, "get_sync_session", return_value=fake_ctx), \
+             patch.object(search_mod, "_embed_query", return_value=self.VECTOR):
+            assert search_mod.semantic_search(self.DOMAIN_ID, "query") == []
