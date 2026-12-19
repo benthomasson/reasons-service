@@ -5,6 +5,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import Session as SyncSession
 
 from reasons_service.config import settings
+from reasons_service.db.scoping import install_domain_scoping
+
+# Central domain isolation: register the ORM scoping listener before any
+# session is created, so every query in every router is covered.
+install_domain_scoping()
 
 _is_sqlite = settings.db_backend == "sqlite"
 

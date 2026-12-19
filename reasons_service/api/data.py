@@ -10,7 +10,7 @@ from reasons_service.audit import audit_log, fire_audit
 from reasons_service.auth import verify_auth, verify_auth_or_public
 from reasons_service.rbac import Action, Role, UserInfo, require_action
 from pydantic import BaseModel
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -18,6 +18,7 @@ from reasons_service.chunking import chunk_markdown
 from reasons_service.config import settings
 from reasons_service.db.connection import get_session, get_sync_session
 from reasons_service.db.models import Domain, Entry, Proposal, Source, SourceChunk, Summary, Topic, User, entry_sources, summary_sources
+from reasons_service.db.scoping import scoped_text
 from reasons_service.db.search import fts_clause
 from reasons_service.rms import api as rms_api
 
@@ -761,7 +762,7 @@ async def search(
     ep["pid"] = str(domain_id)
     order_clause = f"ORDER BY {eo}" if eo else ""
     entry_results = await session.execute(
-        text(
+        scoped_text(
             f"SELECT id, title, topic FROM entries "
             f"WHERE domain_id = :pid AND {ew} "
             f"{order_clause} LIMIT 20"
@@ -779,7 +780,7 @@ async def search(
     # Use substr() instead of left() for SQLite compatibility
     snippet_expr = "substr(c.text, 1, 500)" if settings.db_backend == "sqlite" else "left(c.text, 500)"
     chunk_results = await session.execute(
-        text(
+        scoped_text(
             f"SELECT c.id, c.section, s.slug AS source_slug, s.url AS source_url, "
             f"  s.title AS source_title, {snippet_expr} AS snippet "
             f"FROM source_chunks c "
