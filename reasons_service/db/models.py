@@ -205,6 +205,42 @@ class Summary(Base):
     sources = relationship("Source", secondary=summary_sources, back_populates="summaries")
 
 
+class Claim(Base):
+    __tablename__ = "claims"
+
+    id = Column(String, primary_key=True)
+    domain_id = Column(Uuid(as_uuid=True), ForeignKey("domains.id", ondelete="CASCADE"), primary_key=True)
+    text = Column(Text, nullable=False)
+    status = Column(String, default="IN")
+    source = Column(String)
+    source_hash = Column(String)
+    review_status = Column(String, default="pending")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    domain = relationship("Domain")
+
+
+nogood_claims = Table(
+    "nogood_claims",
+    Base.metadata,
+    Column("nogood_id", String, nullable=False),
+    Column("domain_id", Uuid(as_uuid=True), nullable=False),
+    Column("claim_id", String, nullable=False),
+    ForeignKeyConstraint(
+        ["nogood_id", "domain_id"],
+        ["nogoods.id", "nogoods.domain_id"],
+        ondelete="CASCADE",
+    ),
+    ForeignKeyConstraint(
+        ["claim_id", "domain_id"],
+        ["claims.id", "claims.domain_id"],
+        ondelete="CASCADE",
+    ),
+    UniqueConstraint("nogood_id", "domain_id", "claim_id"),
+)
+
+
 class Nogood(Base):
     __tablename__ = "nogoods"
 
@@ -212,7 +248,6 @@ class Nogood(Base):
     domain_id = Column(Uuid(as_uuid=True), ForeignKey("domains.id", ondelete="CASCADE"), primary_key=True)
     description = Column(Text, nullable=False)
     resolution = Column(Text)
-    claim_ids = Column(JSON)
     discovered_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     resolved_at = Column(DateTime(timezone=True))
 

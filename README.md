@@ -139,6 +139,7 @@ reasons-service/
 | `entries` | Analysis entries and summaries |
 | `claims` | Beliefs with IN/OUT truth values |
 | `nogoods` | Recorded contradictions |
+| `nogood_claims` | Foreign-key join table linking nogoods to claims |
 | `topics` | Topic structure for browsing |
 
 Full-text search via PostgreSQL GIN indexes. Vector similarity via pgvector.

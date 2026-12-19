@@ -115,11 +115,23 @@ CREATE TABLE IF NOT EXISTS nogoods (
     domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
     description TEXT NOT NULL,
     resolution TEXT,
-    claim_ids JSONB,
     discovered_at TIMESTAMPTZ DEFAULT now(),
     resolved_at TIMESTAMPTZ,
     PRIMARY KEY (id, domain_id)
 );
+
+-- Claims involved in a nogood (contradiction), enforced via foreign keys
+CREATE TABLE IF NOT EXISTS nogood_claims (
+    nogood_id TEXT NOT NULL,
+    domain_id UUID NOT NULL,
+    claim_id TEXT NOT NULL,
+    FOREIGN KEY (nogood_id, domain_id) REFERENCES nogoods(id, domain_id) ON DELETE CASCADE,
+    FOREIGN KEY (claim_id, domain_id) REFERENCES claims(id, domain_id) ON DELETE CASCADE,
+    UNIQUE(nogood_id, domain_id, claim_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_nogood_claims_nogood ON nogood_claims(nogood_id, domain_id);
+CREATE INDEX IF NOT EXISTS idx_nogood_claims_claim ON nogood_claims(claim_id, domain_id);
 
 CREATE TABLE IF NOT EXISTS assessments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
