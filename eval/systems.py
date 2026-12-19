@@ -10,12 +10,22 @@ from uuid import uuid4
 import httpx
 
 
+# Sentinel for "cost was attempted but could not be determined" — distinct from
+# a genuine $0.00 spend so undercounting stays detectable downstream.
+COST_UNKNOWN = -1.0
+
+
+def is_unknown_cost(cost_usd: float | None) -> bool:
+    """True when cost_usd is the COST_UNKNOWN sentinel (or still None)."""
+    return cost_usd is None or cost_usd == COST_UNKNOWN
+
+
 @dataclass
 class DriverResponse:
     text: str
     tool_calls: list[dict] = field(default_factory=list)
     latency_seconds: float = 0.0
-    cost_usd: float | None = None
+    cost_usd: float = COST_UNKNOWN
     num_turns: int | None = None
 
 
@@ -79,12 +89,16 @@ class ClaudeCodeDriver:
         except (json.JSONDecodeError, KeyError):
             pass  # Use raw text
 
-        cost = None
+        # Cost is tracked for every attempt; when the driver output does not
+        # carry a cost (missing key, non-JSON output, decode failure) fall back
+        # to the sentinel so the gap is visible rather than silently dropped.
+        cost = COST_UNKNOWN
         num_turns = None
         try:
             raw = json.loads(stdout.decode())
             if isinstance(raw, dict):
-                cost = raw.get("total_cost_usd")
+                if raw.get("total_cost_usd") is not None:
+                    cost = raw["total_cost_usd"]
                 num_turns = raw.get("num_turns")
         except (json.JSONDecodeError, KeyError):
             pass
@@ -147,8 +161,11 @@ class ExpertServiceDriver:
                             tokens.append(data.get("content", ""))
 
         elapsed = time.monotonic() - t0
+        # Expert-service SSE stream carries no cost data; mark it unknown so
+        # totals never imply a complete accounting of spend.
         return DriverResponse(
             text="".join(tokens),
             tool_calls=tool_calls,
             latency_seconds=elapsed,
+            cost_usd=COST_UNKNOWN,
         )
