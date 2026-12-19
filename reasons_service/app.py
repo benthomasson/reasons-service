@@ -19,6 +19,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from reasons_service.api import api_keys, audit as audit_api, domains, data, ask, public, tenants, personas, tasks as tasks_api
 from reasons_service.chat import router as chat_router
 from reasons_service.auth import router as auth_router, security, verify_auth, verify_auth_or_public, verify_auth_web, resolve_domain_role, _LoginRedirect
+from reasons_service.db.scoping import require_domain_scope
 from reasons_service.ratelimit import require_rate_limit
 from fastapi.security import HTTPAuthorizationCredentials
 from reasons_service.config import settings
@@ -214,11 +215,14 @@ app.include_router(public.landing_router, dependencies=[Depends(require_rate_lim
 app.include_router(public.router, dependencies=[Depends(require_rate_limit("default"))])
 
 # API routes (protected by auth)
+# require_domain_scope scopes every ORM query in these routers to the
+# {domain_id} in the path — isolation no longer relies on each handler
+# remembering its WHERE clauses.
 app.include_router(domains.router, dependencies=[Depends(verify_auth), Depends(resolve_domain_role), Depends(require_rate_limit("default"))])
-app.include_router(data.router, dependencies=[Depends(verify_auth_or_public), Depends(resolve_domain_role), Depends(require_rate_limit("default"))])
+app.include_router(data.router, dependencies=[Depends(verify_auth_or_public), Depends(resolve_domain_role), Depends(require_domain_scope), Depends(require_rate_limit("default"))])
 app.include_router(data.tag_router, dependencies=[Depends(verify_auth), Depends(require_rate_limit("default"))])
 
-app.include_router(ask.router, dependencies=[Depends(verify_auth_or_public), Depends(resolve_domain_role), Depends(require_rate_limit("search"))])
+app.include_router(ask.router, dependencies=[Depends(verify_auth_or_public), Depends(resolve_domain_role), Depends(require_domain_scope), Depends(require_rate_limit("search"))])
 app.include_router(audit_api.router, dependencies=[Depends(require_rate_limit("default"))])
 app.include_router(tenants.router, dependencies=[Depends(require_rate_limit("default"))])
 app.include_router(personas.router, dependencies=[Depends(verify_auth), Depends(require_rate_limit("default"))])

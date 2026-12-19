@@ -19,7 +19,7 @@
 reasons_service/
   api/           # FastAPI routers (domains, data, ask)
   core/          # Pipeline logic (fetch, summarize, extract)
-  db/            # SQLAlchemy models, schema.sql, connection
+  db/            # SQLAlchemy models, schema.sql, connection, scoping
   llm/           # LLM provider factory (Vertex AI)
   templates/     # Jinja2 HTML templates
   embeddings.py  # fastembed + pgvector embedding generation
@@ -27,6 +27,24 @@ scripts/
   import_expert.py      # Import from file-based expert repos
   build_embeddings.py   # Build vector embeddings per domain
 ```
+
+## Domain Isolation
+
+Domain scoping is enforced centrally, not per-endpoint:
+
+- `reasons_service/db/scoping.py` registers a `do_orm_execute` listener that
+  appends `domain_id` criteria to every ORM query against a domain-scoped
+  model while a scope is active.
+- The `require_domain_scope` dependency (applied to the routers mounted
+  under `/api/domains/{domain_id}` in `app.py`) activates that scope from
+  the path parameter. Handlers can no longer leak cross-domain rows by
+  forgetting a WHERE clause.
+- Raw `text()` SQL bypasses ORM events; use `scoped_text()` from the same
+  module, which refuses statements touching a domain-scoped table without a
+  `domain_id` predicate.
+- Cross-domain endpoints (domain listing, audit, tasks-by-id, personas)
+  simply never activate a scope. Use the `unscoped()` context manager for
+  explicitly cross-domain work inside a scoped request.
 
 ## Common Commands
 
