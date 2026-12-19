@@ -298,6 +298,19 @@ CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS mcp_authorization_codes (
+    code TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    scopes JSONB DEFAULT '[]',
+    expires_at INT,
+    code_challenge TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    redirect_uri_provided_explicitly BOOLEAN NOT NULL DEFAULT FALSE,
+    resource TEXT,
+    subject TEXT,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
 -- Audit log (append-only)
 CREATE TABLE IF NOT EXISTS audit_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
