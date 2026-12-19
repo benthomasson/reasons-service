@@ -178,10 +178,20 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             expires_in=86400,
         )
 
-    async def load_access_token(self, token: str) -> AccessToken | None:
+    async def load_access_token(
+        self, token: str, client_id: str | None = None
+    ) -> AccessToken | None:
+        """Load an access token by its string.
+
+        The MCP SDK calls this with only the token (it has no client context
+        on the bearer/revocation paths), so `client_id` is an optional filter:
+        when a caller knows which client the token must belong to — as
+        `load_refresh_token` and `load_authorization_code` already enforce —
+        passing it rejects tokens issued to a different client.
+        """
         async with async_session() as session:
             row = await session.get(McpAccessToken, token)
-            if row:
+            if row and (client_id is None or row.client_id == client_id):
                 return _access_token_from_row(row)
         return None
 
