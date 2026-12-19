@@ -19,7 +19,7 @@ from reasons_service.config import settings
 from reasons_service.db.connection import get_session
 from reasons_service.db.models import ChatConversation, ChatMessage as ChatMessageModel, Domain, DomainMember, Persona, TenantMember
 from reasons_service.rbac import Role, UserInfo
-from reasons_service.db.search import quick_belief_search, search_source_chunks
+from reasons_service.db.search import quick_belief_search, search_source_chunks, semantic_search
 from reasons_service.rms import api as rms_api
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,20 @@ TOOLS = [
         "function": {
             "name": "search_beliefs",
             "description": "Search beliefs and source documents with IDF-ranked results. Returns pre-ranked context from both the belief network and source document chunks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The question or search terms"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "semantic_search",
+            "description": "Semantic (embedding similarity) search over entries, beliefs, and sources. Returns the nearest matches by cosine distance. Only available on PostgreSQL with pgvector and built embeddings; returns an empty result otherwise.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -131,6 +145,13 @@ def _execute_tool(tool_name: str, args: dict, domain_ids: list[UUID], visible_to
             if all_chunk_ctx:
                 result["source_context"] = "\n".join(all_chunk_ctx)
             return json.dumps(result)
+        elif tool_name == "semantic_search":
+            all_semantic = []
+            for did in domain_ids:
+                all_semantic.extend(semantic_search(did, args["query"], 10))
+            if not all_semantic:
+                return json.dumps({"results": [], "message": "Semantic search unavailable or no embeddings found."})
+            return json.dumps({"semantic_results": all_semantic})
         elif tool_name == "show_belief":
             for did in domain_ids:
                 result = rms_api.show_node(did, args["belief_id"], visible_to=visible_to)

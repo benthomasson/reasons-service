@@ -552,12 +552,13 @@ async def deep_search(
     q: str,
     session: AsyncSession = Depends(get_session),
 ):
-    from reasons_service.db.search import quick_belief_search, search_source_chunks
+    from reasons_service.db.search import quick_belief_search, search_source_chunks, semantic_search
 
     domain_obj = await _resolve_public_domain(domain_name, session)
-    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources) = await asyncio.gather(
+    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources), semantic_rows = await asyncio.gather(
         asyncio.to_thread(quick_belief_search, domain_obj.id, q, 20),
         asyncio.to_thread(search_source_chunks, domain_obj.id, q, 10),
+        asyncio.to_thread(semantic_search, domain_obj.id, q, 10),
     )
     return JSONResponse(
         {
@@ -574,8 +575,10 @@ async def deep_search(
                  "url": s.url, "category": s.category}
                 for s in chunk_sources
             ],
+            "semantic": semantic_rows,
             "belief_count": len(belief_sources),
             "source_count": len(chunk_sources),
+            "semantic_count": len(semantic_rows),
         },
         headers={"Cache-Control": f"public, max-age={_CACHE_MAX_AGE}"},
     )

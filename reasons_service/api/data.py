@@ -753,7 +753,8 @@ async def search(
     """Full-text search across entries, beliefs, and source chunks.
 
     Uses OR-based tsquery with ts_rank_cd ranking on PostgreSQL,
-    LIKE-based OR search on SQLite.
+    LIKE-based OR search on SQLite.  On PostgreSQL with pgvector it also
+    returns semantic (embedding nearest-neighbour) matches.
     """
     # Search entries
     entry_text = "coalesce(title, '') || ' ' || content"
@@ -790,10 +791,15 @@ async def search(
         cp,
     )
 
+    # Semantic (pgvector) search — empty on SQLite / missing extension
+    from reasons_service.db.search import semantic_search
+    semantic_rows = await asyncio.to_thread(semantic_search, domain_id, q, 10)
+
     return {
         "entries": [dict(r._mapping) for r in entry_results.all()],
         "beliefs": [{"id": b["id"], "text": b["text"], "truth_value": b.get("truth_value", "IN")} for b in belief_rows],
         "sources": [dict(r._mapping) for r in chunk_results.all()],
+        "semantic": semantic_rows,
     }
 
 
@@ -807,14 +813,16 @@ async def deep_search(
     Runs the same retrieval strategy as the LLM-powered /ask endpoint:
     1. TMS belief search with IDF re-ranking (20 results)
     2. Source chunk FTS with IDF re-ranking (10 results)
+    3. Optional pgvector semantic search over stored embeddings
 
     Returns pre-ranked, pre-formatted results ready for client-side synthesis.
     """
-    from reasons_service.db.search import quick_belief_search, search_source_chunks
+    from reasons_service.db.search import quick_belief_search, search_source_chunks, semantic_search
 
-    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources) = await asyncio.gather(
+    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources), semantic_rows = await asyncio.gather(
         asyncio.to_thread(quick_belief_search, domain_id, q, 20),
         asyncio.to_thread(search_source_chunks, domain_id, q, 10),
+        asyncio.to_thread(semantic_search, domain_id, q, 10),
     )
 
     return {
@@ -831,8 +839,10 @@ async def deep_search(
              "url": s.url, "category": s.category}
             for s in chunk_sources
         ],
+        "semantic": semantic_rows,
         "belief_count": len(belief_sources),
         "source_count": len(chunk_sources),
+        "semantic_count": len(semantic_rows),
     }
 
 

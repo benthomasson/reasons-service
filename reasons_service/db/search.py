@@ -1,8 +1,8 @@
 """FTS abstraction layer — PostgreSQL tsvector/tsquery vs SQLite LIKE.
 
 Returns SQL fragments and parameters so callers can build raw SQL queries
-that work on both backends.  Also provides IDF re-ranking and high-level
-search helpers used by the API endpoints.
+that work on both backends.  Also provides IDF re-ranking, pgvector
+semantic search, and high-level search helpers used by the API endpoints.
 """
 
 import math
@@ -337,3 +337,67 @@ def search_source_chunks(domain_id: UUID, query: str, limit: int = 10) -> tuple[
             title=source_title,
         ))
     return "\n\n---\n\n".join(parts), sources
+
+
+def semantic_search(domain_id: UUID, query: str, limit: int = 10) -> list[dict]:
+    """pgvector semantic search over stored embeddings.
+
+    Embeds the query and returns the nearest neighbours from the
+    ``embeddings`` table using pgvector's cosine distance operator
+    (``<=>``), ordered nearest-first.
+
+    Requires the ``vector`` extension (PostgreSQL only); returns an empty
+    list on SQLite or when pgvector/embeddings are unavailable so callers
+    can fall back to the FTS path.
+    """
+    from reasons_service.db.models import Embedding
+
+    if settings.db_backend == "sqlite" or Embedding is None:
+        return []
+
+    try:
+        query_vector = _embed_query(query)
+    except Exception:
+        # Embedding generation (model download, fastembed) failed —
+        # degrade to "no semantic results" rather than erroring the search.
+        return []
+
+    return _semantic_query(domain_id, query_vector, limit)
+
+
+def _embed_query(query: str) -> list[float]:
+    """Embed a query via the fastembed model (thin seam for tests)."""
+    from reasons_service.embeddings import embed_query
+
+    return embed_query(query)
+
+
+def _semantic_query(domain_id: UUID, query_vector: list[float], limit: int) -> list[dict]:
+    """Run the pgvector cosine-distance (<=>) nearest-neighbour query."""
+    sql = sa_text(
+        "SELECT source_table, source_id, label, "
+        "embedding <=> :qv::vector AS distance "
+        "FROM embeddings "
+        "WHERE domain_id = :pid "
+        "ORDER BY embedding <=> :qv::vector "
+        "LIMIT :lim"
+    )
+    try:
+        with get_sync_session() as session:
+            rows = session.execute(
+                sql,
+                {"qv": str(query_vector), "pid": str(domain_id), "lim": limit},
+            ).all()
+    except Exception:
+        # The embeddings table may not exist (pgvector extension absent at
+        # migration time) — fall back to the FTS path.
+        return []
+    return [
+        {
+            "source_table": r.source_table,
+            "source_id": r.source_id,
+            "label": r.label,
+            "distance": float(r.distance),
+        }
+        for r in rows
+    ]
