@@ -71,7 +71,7 @@ if _provider:
         if not code or not state:
             return HTMLResponse("Missing code or state parameter", status_code=400)
 
-        pending = _provider._pending_auth.pop(state, None)
+        pending = await _provider.pop_pending_auth(state)
         if not pending:
             return HTMLResponse("Invalid or expired state", status_code=400)
 

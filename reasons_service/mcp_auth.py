@@ -1,11 +1,13 @@
 """OAuth 2.1 authorization server provider for the MCP endpoint.
 
-Delegates user identity to Google OAuth. Persists clients and tokens
-to the database so sessions survive server restarts.
+Delegates user identity to Google OAuth. Persists clients, tokens,
+and pending authorization state to the database so sessions survive
+server restarts and are shared across worker processes.
 """
 
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from mcp.server.auth.provider import (
@@ -22,9 +24,13 @@ from pydantic import AnyUrl
 from sqlalchemy import delete, select
 
 from reasons_service.db.connection import async_session
-from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
+from reasons_service.db.models import McpAccessToken, McpClient, McpPendingAuth, McpRefreshToken
 
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
+
+# Pending authorizations are only valid for a short window; older rows are
+# dropped so abandoned OAuth flows do not accumulate in the shared store.
+PENDING_AUTH_TTL = timedelta(minutes=10)
 
 
 class _OpenClient(OAuthClientInformationFull):
@@ -111,10 +117,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         state = secrets.token_urlsafe(32)
-        self._pending_auth[state] = {
-            "params": params,
-            "client_id": client.client_id,
-        }
+        await self.store_pending_auth(state, params, client.client_id)
 
         google_params = {
             "client_id": self.google_client_id,
@@ -126,6 +129,43 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             "prompt": "consent",
         }
         return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(google_params)}"
+
+    async def store_pending_auth(self, state: str, params: AuthorizationParams, client_id: str) -> None:
+        """Persist pending authorization parameters keyed by OAuth state.
+
+        Stored in the database so the Google callback — which may be served
+        by a different worker process — can complete the authorization."""
+        async with async_session() as session:
+            session.add(McpPendingAuth(
+                state=state,
+                client_id=client_id,
+                params=params.model_dump(mode="json"),
+            ))
+            await session.commit()
+
+    async def pop_pending_auth(self, state: str) -> dict | None:
+        """Consume and return the pending authorization for `state`.
+
+        Returns {"params": AuthorizationParams, "client_id": str} or None if
+        the state is unknown or has expired."""
+        async with async_session() as session:
+            row = await session.get(McpPendingAuth, state)
+            if row is None:
+                return None
+            await session.delete(row)
+            await session.commit()
+
+        if row.created_at is not None:
+            created_at = row.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - created_at > PENDING_AUTH_TTL:
+                return None
+
+        return {
+            "params": AuthorizationParams.model_validate(row.params),
+            "client_id": row.client_id,
+        }
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str

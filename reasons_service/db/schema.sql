@@ -298,6 +298,14 @@ CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- MCP OAuth pending authorization state (shared across workers)
+CREATE TABLE IF NOT EXISTS mcp_pending_auth (
+    state TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    params JSONB NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
 -- Audit log (append-only)
 CREATE TABLE IF NOT EXISTS audit_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
