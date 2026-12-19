@@ -66,6 +66,10 @@ class Settings(BaseModel):
     api_key: str = os.getenv("REASONS_SERVICE_API_KEY", os.getenv("EXPERT_SERVICE_API_KEY", ""))
     mcp_issuer_url: str = os.getenv("MCP_ISSUER_URL", "https://reasons.reasonsforge.com/mcp")
     mcp_base_url: str = os.getenv("MCP_BASE_URL", "http://localhost:8000")
+    # MCP dev mode — explicitly allows MCP tool calls without an authenticated
+    # access token (for local development without OAuth configured). Scope
+    # enforcement fails closed unless this is enabled.
+    mcp_dev_mode: bool = os.getenv("MCP_DEV_MODE", "false").lower() in ("true", "1", "yes")
     public_registration: bool = os.getenv("REASONS_PUBLIC_REGISTRATION", "false").lower() in ("true", "1", "yes")
     # Rate limiting
     rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() in ("true", "1", "yes")
