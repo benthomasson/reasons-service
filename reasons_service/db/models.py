@@ -333,6 +333,27 @@ class McpRefreshToken(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class McpAuthorizationCode(Base):
+    """OAuth 2.1 authorization codes issued by the MCP authorization server.
+
+    Persisted to the database so the code issued by the /oauth/callback worker
+    can be exchanged by any worker process (not just the one that issued it).
+    """
+
+    __tablename__ = "mcp_authorization_codes"
+
+    code = Column(String, primary_key=True)
+    client_id = Column(String, nullable=False)
+    scopes = Column(JSON, default=list)
+    expires_at = Column(Integer)
+    code_challenge = Column(String, nullable=False)
+    redirect_uri = Column(String, nullable=False)
+    redirect_uri_provided_explicitly = Column(Boolean, nullable=False, default=False)
+    resource = Column(String)
+    subject = Column(String)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
