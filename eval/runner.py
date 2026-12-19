@@ -1,5 +1,6 @@
 """Evaluation runner — orchestrates questions across systems."""
 
+import asyncio
 import json
 import sys
 import time
@@ -113,6 +114,30 @@ def get_driver(system_name: str, domain_id: str, base_url: str, aap_dir: str):
         raise ValueError(f"Unknown system: {system_name}")
 
 
+async def ask_with_retry(
+    driver,
+    question: str,
+    attempts: int = 3,
+    base_delay: float = 2.0,
+) -> DriverResponse:
+    """Ask a driver a question, retrying transient failures with backoff."""
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await driver.ask(question)
+        except Exception as e:  # noqa: BLE001 — retry any ask failure
+            last_error = e
+            if attempt == attempts:
+                break
+            delay = base_delay * (2 ** (attempt - 1))
+            print(
+                f"ERROR (attempt {attempt}/{attempts}) — {e}; retrying in {delay:.0f}s",
+                file=sys.stderr,
+            )
+            await asyncio.sleep(delay)
+    raise last_error
+
+
 async def run_evaluation(
     systems: list[str],
     questions: list[dict],
@@ -150,7 +175,7 @@ async def run_evaluation(
             print(f"  [{i}/{total}] {q['id']}: ", end="", file=sys.stderr, flush=True)
 
             try:
-                response = await driver.ask(q_text)
+                response = await ask_with_retry(driver, q_text)
             except Exception as e:
                 print(f"ERROR — {e}", file=sys.stderr)
                 sr.results.append(
