@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import secrets
 import time
 
@@ -184,8 +185,18 @@ def _require_scope(*scopes: str) -> None:
         raise McpError(INVALID_PARAMS, f"Missing required scope: {' or '.join(scopes)}")
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _is_uuid(value: str) -> bool:
+    """Return True only for canonical 8-4-4-4-12 hex UUIDs."""
+    return _UUID_RE.fullmatch(value) is not None
+
+
 async def _resolve(domain: str) -> str:
-    if len(domain) == 36 and domain.count("-") == 4:
+    if _is_uuid(domain):
         return domain
     async with httpx.AsyncClient() as client:
         resp = await client.get(
