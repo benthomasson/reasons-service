@@ -8,7 +8,7 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.types import INVALID_PARAMS, ErrorData
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -349,20 +349,30 @@ async def find_issues(domain: str) -> str:
 
 
 @mcp.tool()
-async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offset: int = 0) -> str:
+async def list_beliefs(status: str = "IN", domain: str = "", limit: int = 50, offset: int = 0) -> str:
     """List beliefs in the knowledge base with pagination.
 
+    By default only IN (currently believed) beliefs are returned. Retracted
+    (OUT) beliefs are a deliberate audit opt-in: pass status="OUT" to see
+    them. Any other value is rejected so OUT beliefs are never exposed as a
+    general read path.
+
     Args:
-        status: Filter by truth value -- "IN", "OUT", or empty for all
+        status: Truth-value filter -- "IN" (default) or "OUT" for the audit view
         domain: Domain name or UUID
         limit: Maximum number of results to return (default 50)
         offset: Number of results to skip (default 0)
     """
     _require_scope(SCOPE_READ)
+    if status not in ("IN", "OUT"):
+        raise McpError(
+            ErrorData(
+                code=INVALID_PARAMS,
+                message='status must be "IN" or "OUT"',
+            )
+        )
     pid = await _resolve(domain)
-    params: dict = {"limit": limit, "offset": offset}
-    if status:
-        params["status"] = status
+    params: dict = {"limit": limit, "offset": offset, "status": status}
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs",
