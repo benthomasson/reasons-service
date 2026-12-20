@@ -7,11 +7,11 @@ test:
 	uv run pytest tests/
 
 lint:
-	uv run ruff check reasons_service/ tests/
+	uv run ruff check reasons_service/ tests/ eval/
 
 lint-fix:
-	uv run ruff check --fix reasons_service/ tests/
-	uv run ruff format reasons_service/ tests/
+	uv run ruff check --fix reasons_service/ tests/ eval/
+	uv run ruff format reasons_service/ tests/ eval/
 
 check: lint test
 

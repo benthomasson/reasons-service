@@ -6,7 +6,13 @@ import json
 import sys
 from pathlib import Path
 
-from eval.runner import load_questions, run_evaluation
+from eval.runner import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_BACKOFF_SECONDS,
+    load_questions,
+    run_evaluation,
+)
 
 EVAL_DIR = Path(__file__).parent
 ALL_SYSTEMS = ["claude-code", "expert-service-gemini", "expert-service-claude"]
@@ -54,8 +60,42 @@ def main():
         default=None,
         help="Output JSON path (default: eval/results/YYYY-MM-DD_run.json)",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Max questions in flight per system (default: {DEFAULT_CONCURRENCY})",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_MAX_ATTEMPTS,
+        help=f"Max attempts per question (default: {DEFAULT_MAX_ATTEMPTS})",
+    )
+    parser.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=DEFAULT_RETRY_BACKOFF_SECONDS,
+        help="Base backoff in seconds between retries (default: 2.0)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-question driver timeout in seconds "
+        "(default: EVAL_DRIVER_TIMEOUT_SECONDS or 300)",
+    )
 
     args = parser.parse_args()
+
+    if args.concurrency < 1:
+        parser.error("--concurrency must be >= 1")
+    if args.retries < 1:
+        parser.error("--retries must be >= 1")
+    if args.retry_backoff < 0:
+        parser.error("--retry-backoff must be >= 0")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be > 0")
 
     # Resolve systems
     systems = ALL_SYSTEMS if "all" in args.systems else args.systems
@@ -81,6 +121,10 @@ def main():
             base_url=args.base_url,
             aap_dir=args.aap_dir,
             limit=args.limit,
+            concurrency=args.concurrency,
+            max_attempts=args.retries,
+            retry_backoff_seconds=args.retry_backoff,
+            timeout_seconds=args.timeout,
         )
     )
 
