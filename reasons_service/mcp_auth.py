@@ -4,8 +4,10 @@ Delegates user identity to Google OAuth. Persists clients and tokens
 to the database so sessions survive server restarts.
 """
 
+import hashlib
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from mcp.server.auth.provider import (
@@ -26,6 +28,17 @@ from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
 
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
 
+ACCESS_TOKEN_TTL_SECONDS = 86400
+
+
+def _hash_token(token: str) -> str:
+    """SHA-256 digest used as the stored identifier for bearer tokens.
+
+    Only the digest is persisted; the raw token value is never written
+    to the database.
+    """
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 class _OpenClient(OAuthClientInformationFull):
     """Client that accepts any redirect_uri. Used for auto-registered clients
@@ -45,12 +58,19 @@ def _client_from_row(row: McpClient) -> OAuthClientInformationFull:
     return cls.model_validate(row.client_data)
 
 
-def _access_token_from_row(row: McpAccessToken) -> AccessToken:
+def _access_token_from_row(row: McpAccessToken, token: str) -> AccessToken:
+    expires_at: float | None = None
+    if row.expires_at is not None:
+        expires = row.expires_at
+        if expires.tzinfo is None:
+            # SQLite returns naive datetimes for DateTime(timezone=True) columns
+            expires = expires.replace(tzinfo=timezone.utc)
+        expires_at = expires.timestamp()
     return AccessToken(
-        token=row.token,
+        token=token,
         client_id=row.client_id,
         scopes=row.scopes or [],
-        expires_at=row.expires_at,
+        expires_at=expires_at,
         resource=row.resource,
         subject=row.subject,
     )
@@ -152,11 +172,11 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         scopes = self._validate_scopes(authorization_code.scopes)
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + 86400
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS)
 
         async with async_session() as session:
             session.add(McpAccessToken(
-                token=access,
+                token_hash=_hash_token(access),
                 client_id=client.client_id,
                 scopes=scopes,
                 expires_at=expires_at,
@@ -180,9 +200,9 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         async with async_session() as session:
-            row = await session.get(McpAccessToken, token)
+            row = await session.get(McpAccessToken, _hash_token(token))
             if row:
-                return _access_token_from_row(row)
+                return _access_token_from_row(row, token)
         return None
 
     async def load_refresh_token(
@@ -205,7 +225,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         validated_scopes = self._validate_scopes(effective)
         access = secrets.token_urlsafe(32)
         new_refresh = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + 86400
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS)
 
         async with async_session() as session:
             # Delete old refresh token
@@ -221,7 +241,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             )
             # Issue new tokens
             session.add(McpAccessToken(
-                token=access,
+                token_hash=_hash_token(access),
                 client_id=client.client_id,
                 scopes=validated_scopes,
                 expires_at=expires_at,
@@ -246,7 +266,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         async with async_session() as session:
             if isinstance(token, AccessToken):
                 await session.execute(
-                    delete(McpAccessToken).where(McpAccessToken.token == token.token)
+                    delete(McpAccessToken).where(McpAccessToken.token_hash == _hash_token(token.token))
                 )
             elif isinstance(token, RefreshToken):
                 await session.execute(

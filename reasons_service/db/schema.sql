@@ -277,10 +277,10 @@ CREATE TABLE IF NOT EXISTS mcp_clients (
 );
 
 CREATE TABLE IF NOT EXISTS mcp_access_tokens (
-    token TEXT PRIMARY KEY,
+    token_hash TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
     scopes JSONB DEFAULT '[]',
-    expires_at INT,
+    expires_at TIMESTAMPTZ,
     resource TEXT,
     subject TEXT,
     created_at TIMESTAMPTZ DEFAULT now()
