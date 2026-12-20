@@ -1,14 +1,19 @@
 """Tests for authentication and RBAC."""
 
+import os
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from starlette.middleware.sessions import SessionMiddleware
 
 from reasons_service.auth import verify_auth, verify_auth_or_public, verify_auth_web, _LoginRedirect
+from reasons_service.config import Settings
 from reasons_service.rbac import Action, Role, UserInfo, has_permission, require_action
 
 
@@ -213,6 +218,50 @@ class TestWebAuthRedirect:
             resp = client.get("/web-protected")
         assert resp.status_code == 307
         assert resp.headers["location"] == "/login"
+
+
+# --- Partial Google OAuth configuration ---
+
+
+class TestPartialGoogleCredentials:
+    """Exactly one of GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET must not silently
+    disable OAuth — Settings must refuse to load."""
+
+    def test_client_id_without_secret_raises(self):
+        with pytest.raises(ValidationError, match="both be set"):
+            Settings(google_client_id="abc.apps.googleusercontent.com", google_client_secret="")
+
+    def test_secret_without_client_id_raises(self):
+        with pytest.raises(ValidationError, match="both be set"):
+            Settings(google_client_id="", google_client_secret="shh")
+
+    def test_both_set_is_valid(self):
+        s = Settings(google_client_id="abc.apps.googleusercontent.com", google_client_secret="shh")
+        assert s.google_client_id == "abc.apps.googleusercontent.com"
+        assert s.google_client_secret == "shh"
+
+    def test_neither_set_is_valid(self):
+        s = Settings(google_client_id="", google_client_secret="")
+        assert s.google_client_id == ""
+        assert s.google_client_secret == ""
+
+    def test_app_fails_fast_on_partial_credentials(self):
+        """Starting the app with exactly one credential set must fail loudly,
+        rather than serving an MCP endpoint with OAuth silently disabled.
+
+        Uses a subprocess because Settings reads GOOGLE_CLIENT_ID/SECRET at
+        module import time.
+        """
+        env = {**os.environ, "GOOGLE_CLIENT_ID": "abc.apps.googleusercontent.com"}
+        env.pop("GOOGLE_CLIENT_SECRET", None)
+        env.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
+        env.setdefault("DATABASE_URL_SYNC", "sqlite://")
+        result = subprocess.run(
+            [sys.executable, "-c", "import reasons_service.app"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert result.returncode != 0
+        assert "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must both be set" in result.stderr
 
 
 # --- Login/logout routes ---
