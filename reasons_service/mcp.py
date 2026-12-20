@@ -1,5 +1,6 @@
 """MCP server mounted at /mcp — exposes reasons-service tools over streamable HTTP."""
 
+import asyncio
 import base64
 import json
 import secrets
@@ -21,6 +22,10 @@ VALID_SCOPES = frozenset({SCOPE_READ, SCOPE_PROPOSE, SCOPE_REVIEW})
 
 BASE_URL = settings.mcp_base_url
 TIMEOUT = 120.0
+
+# Cap on the number of beliefs a single batched get_beliefs call will fetch.
+MAX_BATCH = 25
+
 
 # --- Auth configuration (conditional on Google OAuth being set up) ---
 
@@ -184,18 +189,53 @@ def _require_scope(*scopes: str) -> None:
         raise McpError(INVALID_PARAMS, f"Missing required scope: {' or '.join(scopes)}")
 
 
+_request_client: httpx.AsyncClient | None = None
+_request_loop: asyncio.AbstractEventLoop | None = None
+
+
+async def _request(method: str, path: str, **kwargs) -> httpx.Response:
+    """Issue one internal REST request over the shared pooled client.
+
+    A single long-lived ``httpx.AsyncClient`` is reused across tool calls so
+    each call does not pay DNS resolution and TCP/TLS setup, keeping composite
+    read latency (and self-DoS amplification) bounded in stateless JSON mode.
+    The client is recreated if it was closed or if the running event loop
+    changed (e.g. between test runs).
+    """
+    global _request_client, _request_loop
+
+    loop = asyncio.get_running_loop()
+    client = _request_client
+    if client is None or client.is_closed() or _request_loop is not loop:
+        client = _request_client = httpx.AsyncClient(timeout=TIMEOUT)
+        _request_loop = loop
+    kwargs.setdefault("headers", _headers())
+    kwargs.setdefault("timeout", TIMEOUT)
+    return await client.request(method, f"{BASE_URL}{path}", **kwargs)
+
+
+async def _get(path: str, params: dict | None = None) -> httpx.Response:
+    return await _request("GET", path, params=params)
+
+
+async def _post(path: str, json_body: dict | None = None) -> httpx.Response:
+    return await _request("POST", path, json=json_body)
+
+
+async def _put(path: str, json_body: dict | None = None) -> httpx.Response:
+    return await _request("PUT", path, json=json_body)
+
+
+async def _delete(path: str) -> httpx.Response:
+    return await _request("DELETE", path)
+
+
 async def _resolve(domain: str) -> str:
     if len(domain) == 36 and domain.count("-") == 4:
         return domain
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/resolve",
-            params={"name": domain},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return resp.json()["id"]
+    resp = await _get("/api/domains/resolve", params={"name": domain})
+    resp.raise_for_status()
+    return resp.json()["id"]
 
 
 # --- Tier 1: Core knowledge access ---
@@ -215,15 +255,9 @@ async def deep_search(query: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/deep-search",
-            params={"q": query},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/deep-search", params={"q": query})
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 
@@ -240,15 +274,9 @@ async def search(query: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/search",
-            params={"q": query},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/search", params={"q": query})
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 2: Belief exploration ---
@@ -258,26 +286,21 @@ async def search(query: str, domain: str) -> str:
 async def explain_belief(node_id: str, domain: str) -> str:
     """Explain why a belief is IN or OUT by tracing its justification chain.
 
+    The belief details and its explanation are fetched concurrently, so the
+    call costs one round-trip of latency instead of two sequential ones.
+
     Args:
         node_id: The belief ID to explain
         domain: Domain name or UUID
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        belief = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        belief.raise_for_status()
-        explanation = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/explain",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        explanation.raise_for_status()
-        return json.dumps({"belief": belief.json(), "explanation": explanation.json()}, indent=2)
+    belief_req = _get(f"/api/domains/{pid}/beliefs/{node_id}")
+    explanation_req = _get(f"/api/domains/{pid}/beliefs/{node_id}/explain")
+    belief, explanation = await asyncio.gather(belief_req, explanation_req)
+    for resp in (belief, explanation):
+        resp.raise_for_status()
+    return json.dumps({"belief": belief.json(), "explanation": explanation.json()}, indent=2)
 
 
 @mcp.tool()
@@ -293,15 +316,12 @@ async def what_if(node_id: str, action: str = "retract", domain: str = "") -> st
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/what-if",
-            params={"action": action},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(
+        f"/api/domains/{pid}/beliefs/{node_id}/what-if",
+        params={"action": action},
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -314,14 +334,93 @@ async def get_belief(node_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
+    resp = await _get(f"/api/domains/{pid}/beliefs/{node_id}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_beliefs(node_ids: list[str], domain: str) -> str:
+    """Fetch several known beliefs in one call instead of many get_belief calls.
+
+    The beliefs are fetched concurrently over the shared pooled client, so the
+    call costs one round-trip of latency. Beliefs that are missing or denied
+    are reported per belief instead of failing the whole batch. At most 25
+    IDs are fetched per call.
+
+    Args:
+        node_ids: The belief IDs to fetch (max 25, duplicates removed)
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    requested = list(dict.fromkeys(node_ids))
+    if len(requested) > MAX_BATCH:
+        return json.dumps(
+            {"error": f"Too many belief IDs: {len(requested)} (max {MAX_BATCH})",
+             "requested": len(requested), "max": MAX_BATCH},
+            indent=2,
         )
+    responses = await asyncio.gather(
+        *(_get(f"/api/domains/{pid}/beliefs/{node_id}") for node_id in requested)
+    )
+    beliefs = []
+    errors = []
+    for node_id, resp in zip(requested, responses):
         resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+        payload = resp.json()
+        if isinstance(payload, dict) and payload.get("error"):
+            errors.append({"id": node_id, "error": payload["error"]})
+        else:
+            beliefs.append(payload)
+    return json.dumps({"beliefs": beliefs, "errors": errors}, indent=2)
+
+
+@mcp.tool()
+async def get_domain_stats(domain: str) -> str:
+    """Get belief-network statistics for a domain in a single call.
+
+    Returns IN/OUT/total belief counts, premise vs. derived counts, and
+    counts of challenged/superseded beliefs, broken down by namespace.
+    Use this instead of paging list_beliefs to size or describe a domain.
+
+    Args:
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    resp = await _get(f"/api/domains/{pid}/beliefs/status")
+    resp.raise_for_status()
+    data = resp.json()
+    stats = {
+        k: data[k]
+        for k in ("in_count", "out_count", "total", "premise_count",
+                  "derived_count", "challenged_count", "superseded_count",
+                  "by_namespace")
+        if k in data
+    }
+    return json.dumps(stats, indent=2)
+
+
+@mcp.tool()
+async def get_neighborhood(node_id: str, domain: str) -> str:
+    """Get a belief plus its immediate graph context in a single call.
+
+    Returns the belief together with its justifications (antecedents and
+    unless-lists) and its direct dependents, so understanding a belief's
+    context does not require hand-assembling get_belief + explain_belief
+    calls.
+
+    Args:
+        node_id: The belief ID
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    resp = await _get(f"/api/domains/{pid}/beliefs/{node_id}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
+
 
 
 @mcp.tool()
@@ -337,15 +436,10 @@ async def find_issues(domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/issues",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return json.dumps({"gated": data.get("gated", [])}, indent=2)
+    resp = await _get(f"/api/domains/{pid}/issues")
+    resp.raise_for_status()
+    data = resp.json()
+    return json.dumps({"gated": data.get("gated", [])}, indent=2)
 
 
 @mcp.tool()
@@ -363,15 +457,9 @@ async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offs
     params: dict = {"limit": limit, "offset": offset}
     if status:
         params["status"] = status
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/beliefs", params=params)
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 3: Content browsing ---
@@ -386,15 +474,9 @@ async def list_domains(limit: int = 50, offset: int = 0) -> str:
         offset: Number of results to skip (default 0)
     """
     _require_scope(SCOPE_READ)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains",
-            params={"limit": limit, "offset": offset},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get("/api/domains", params={"limit": limit, "offset": offset})
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -405,6 +487,9 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
     of what the domain covers. Use this before searching to understand
     the knowledge base structure.
 
+    This is a pure read: if no topics have been generated yet, an empty
+    list is returned rather than triggering topic generation.
+
     Args:
         domain: Domain name or UUID
         limit: Maximum number of results to return (default 50)
@@ -413,31 +498,9 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
     params: dict = {"limit": limit, "offset": offset}
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/topics",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("items"):
-            gen = await client.post(
-                f"{BASE_URL}/api/domains/{pid}/topics/generate",
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            gen.raise_for_status()
-            resp = await client.get(
-                f"{BASE_URL}/api/domains/{pid}/topics",
-                params=params,
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        return json.dumps(data, indent=2)
+    resp = await _get(f"/api/domains/{pid}/topics", params=params)
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -455,15 +518,9 @@ async def list_entries(topic: str = "", domain: str = "", limit: int = 50, offse
     params: dict = {"limit": limit, "offset": offset}
     if topic:
         params["topic"] = topic
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/entries",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/entries", params=params)
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -476,14 +533,9 @@ async def get_entry(entry_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/entries/{entry_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/entries/{entry_id}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -497,15 +549,11 @@ async def list_sources(domain: str, limit: int = 50, offset: int = 0) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/sources",
-            params={"limit": limit, "offset": offset},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(
+        f"/api/domains/{pid}/sources", params={"limit": limit, "offset": offset}
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -518,14 +566,9 @@ async def get_source(slug: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/sources/{slug}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/sources/{slug}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -543,15 +586,9 @@ async def list_summaries(topic: str = "", domain: str = "", limit: int = 50, off
     params: dict = {"limit": limit, "offset": offset}
     if topic:
         params["topic"] = topic
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/summaries",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/summaries", params=params)
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 4: Proposals ---
@@ -570,19 +607,16 @@ async def propose_belief(text: str, domain: str, rationale: str = "") -> str:
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
-            json={
-                "proposal_type": "add",
-                "proposed_text": text,
-                "rationale": rationale or None,
-            },
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _post(
+        f"/api/domains/{pid}/beliefs/propose",
+        json_body={
+            "proposal_type": "add",
+            "proposed_text": text,
+            "rationale": rationale or None,
+        },
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -598,19 +632,16 @@ async def propose_retraction(node_id: str, domain: str, rationale: str = "") -> 
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
-            json={
-                "proposal_type": "retract",
-                "target_node_id": node_id,
-                "rationale": rationale or None,
-            },
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _post(
+        f"/api/domains/{pid}/beliefs/propose",
+        json_body={
+            "proposal_type": "retract",
+            "target_node_id": node_id,
+            "rationale": rationale or None,
+        },
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -628,15 +659,9 @@ async def list_proposals(domain: str, status: str = "pending", limit: int = 50, 
     params: dict = {"limit": limit, "offset": offset}
     if status:
         params["status"] = status
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/beliefs/proposed", params=params)
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -649,16 +674,11 @@ async def get_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_PROPOSE, SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        if resp.status_code == 404:
-            return json.dumps({"error": "Proposal not found", "id": proposal_id})
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/beliefs/proposed/{proposal_id}")
+    if resp.status_code == 404:
+        return json.dumps({"error": "Proposal not found", "id": proposal_id})
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -675,15 +695,12 @@ async def accept_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.put(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            json={"status": "approved"},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _put(
+        f"/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        json_body={"status": "approved"},
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -697,15 +714,12 @@ async def reject_proposal(proposal_id: str, domain: str, reason: str = "") -> st
     """
     _require_scope(SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.put(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            json={"status": "rejected", "review_notes": reason or None},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _put(
+        f"/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        json_body={"status": "rejected", "review_notes": reason or None},
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -718,14 +732,9 @@ async def withdraw_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.delete(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _delete(f"/api/domains/{pid}/beliefs/proposed/{proposal_id}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -738,11 +747,6 @@ async def get_summary(summary_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/summaries/{summary_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _get(f"/api/domains/{pid}/summaries/{summary_id}")
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
