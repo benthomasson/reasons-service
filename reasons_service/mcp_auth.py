@@ -181,7 +181,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     async def load_access_token(self, token: str) -> AccessToken | None:
         async with async_session() as session:
             row = await session.get(McpAccessToken, token)
-            if row:
+            if row and row.expires_at and row.expires_at > time.time():
                 return _access_token_from_row(row)
         return None
 
