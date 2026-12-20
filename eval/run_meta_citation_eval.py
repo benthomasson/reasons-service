@@ -18,7 +18,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from eval.meta_systems import MetaExpertDriver, MetaResponse, extract_citations
+from eval.meta_systems import MetaExpertDriver, MetaResponse
 
 EVAL_DIR = Path(__file__).parent
 
