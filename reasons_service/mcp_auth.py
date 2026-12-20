@@ -243,13 +243,33 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        """Revoke a token along with its counterpart of the other type.
+
+        Revoking an access token also revokes its refresh token, and
+        revoking a refresh token also revokes outstanding access tokens,
+        so neither token type outlives the other. Counterparts are matched
+        on (client_id, subject), the same linkage used when issuing and
+        rotating tokens. Unknown or already-revoked tokens are a no-op,
+        and tokens stored without a subject cannot be linked to a
+        counterpart, so only the token row itself is removed.
+        """
+        if isinstance(token, AccessToken):
+            own, counterpart = McpAccessToken, McpRefreshToken
+        elif isinstance(token, RefreshToken):
+            own, counterpart = McpRefreshToken, McpAccessToken
+        else:
+            return
+
         async with async_session() as session:
-            if isinstance(token, AccessToken):
+            row = await session.get(own, token.token)
+            if row is None:
+                return
+            await session.delete(row)
+            if row.subject is not None:
                 await session.execute(
-                    delete(McpAccessToken).where(McpAccessToken.token == token.token)
-                )
-            elif isinstance(token, RefreshToken):
-                await session.execute(
-                    delete(McpRefreshToken).where(McpRefreshToken.token == token.token)
+                    delete(counterpart).where(
+                        counterpart.client_id == row.client_id,
+                        counterpart.subject == row.subject,
+                    )
                 )
             await session.commit()
