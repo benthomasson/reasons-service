@@ -38,10 +38,10 @@ class SystemResults:
     def oe_results(self) -> list[QuestionResult]:
         return [r for r in self.results if r.question_type == "open_ended"]
 
-    def mc_accuracy(self) -> float:
+    def mc_accuracy(self) -> float | None:
         mc = self.mc_results
         if not mc:
-            return 0.0
+            return None
         return sum(1 for r in mc if r.mc_score and r.mc_score.correct) / len(mc)
 
     def summary(self) -> dict:
@@ -60,7 +60,7 @@ class SystemResults:
         return {
             "mc_correct": mc_correct,
             "mc_total": len(mc),
-            "mc_accuracy": round(self.mc_accuracy(), 4),
+            "mc_accuracy": round(self.mc_accuracy(), 4) if mc else None,
             "oe_avg_normalized": round(oe_avg, 4),
             "oe_total": len(oe),
             "avg_latency": round(
@@ -200,7 +200,10 @@ async def run_evaluation(
 
         # Print system summary
         s = sr.summary()
-        print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} ({s['mc_accuracy']:.0%})", file=sys.stderr)
+        if s["mc_total"]:
+            print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} ({s['mc_accuracy']:.0%})", file=sys.stderr)
+        else:
+            print(f"\n  Summary: MC={s['mc_correct']}/{s['mc_total']} (N/A)", file=sys.stderr)
         if s["oe_total"]:
             print(f"           OE avg={s['oe_avg_normalized']:.0%}", file=sys.stderr)
         print(f"           Avg latency={s['avg_latency']}s, Avg tools={s['avg_tool_calls']}", file=sys.stderr)
