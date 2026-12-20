@@ -22,6 +22,39 @@ VALID_SCOPES = frozenset({SCOPE_READ, SCOPE_PROPOSE, SCOPE_REVIEW})
 BASE_URL = settings.mcp_base_url
 TIMEOUT = 120.0
 
+# --- Shared HTTP client -----------------------------------------------------
+#
+# Every tool used to construct its own `httpx.AsyncClient` per call, paying
+# connection setup and DNS resolution for each request and multiplying
+# sockets/fds under burst load. A single pooled client amortizes connection
+# cost across all tool calls (see mcp-tools-create-new-httpx-client-per-call).
+
+_client: httpx.AsyncClient | None = None
+
+
+def _shared_client() -> httpx.AsyncClient:
+    """Return the process-wide pooled HTTP client, creating it on first use."""
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=TIMEOUT,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            ),
+        )
+    return _client
+
+
+async def _close_shared_client() -> None:
+    """Close the pooled client (used by app shutdown for clean tests)."""
+    global _client
+    if _client is not None and not _client.is_closed:
+        await _client.aclose()
+    _client = None
+
+
 # --- Auth configuration (conditional on Google OAuth being set up) ---
 
 _auth_kwargs: dict = {}
@@ -187,15 +220,14 @@ def _require_scope(*scopes: str) -> None:
 async def _resolve(domain: str) -> str:
     if len(domain) == 36 and domain.count("-") == 4:
         return domain
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/resolve",
-            params={"name": domain},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return resp.json()["id"]
+    client = _shared_client()
+    resp = await client.get(
+        f"{BASE_URL}/api/domains/resolve",
+        params={"name": domain},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return resp.json()["id"]
 
 
 # --- Tier 1: Core knowledge access ---
@@ -215,16 +247,13 @@ async def deep_search(query: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/deep-search",
-            params={"q": query},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
-
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/deep-search",
+        params={"q": query},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -240,15 +269,13 @@ async def search(query: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/search",
-            params={"q": query},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/search",
+        params={"q": query},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 2: Belief exploration ---
@@ -264,20 +291,12 @@ async def explain_belief(node_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        belief = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        belief.raise_for_status()
-        explanation = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/explain",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        explanation.raise_for_status()
-        return json.dumps({"belief": belief.json(), "explanation": explanation.json()}, indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/full",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -293,15 +312,13 @@ async def what_if(node_id: str, action: str = "retract", domain: str = "") -> st
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/what-if",
-            params={"action": action},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/what-if",
+        params={"action": action},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -314,14 +331,78 @@ async def get_belief(node_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_beliefs(node_ids: list[str], domain: str) -> str:
+    """Fetch many beliefs in a single call.
+
+    Use this instead of repeated get_belief calls when assembling context
+    from a list of belief IDs (e.g. the antecedents of an explanation).
+
+    Args:
+        node_ids: Up to 25 belief IDs
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/batch",
+        params={"node_ids": ",".join(node_ids)},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_neighborhood(node_id: str, domain: str, depth: int = 1) -> str:
+    """Get a belief plus its antecedents and dependents in a single call.
+
+    Returns the center belief, the beliefs its justifications rest on
+    (antecedents), and the beliefs that depend on it — the local context
+    an agent usually needs, without one call per neighbor.
+
+    Args:
+        node_id: The belief ID at the center
+        domain: Domain name or UUID
+        depth: How many hops to expand (1-3, default 1)
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/neighborhood",
+        params={"depth": depth},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_domain_stats(domain: str) -> str:
+    """Get aggregate counts for a domain in a single call.
+
+    Returns belief counts by truth value, source/entry/summary counts,
+    nogood count, and pending proposal count — without listing anything.
+
+    Args:
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/stats",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -337,15 +418,13 @@ async def find_issues(domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/issues",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return json.dumps({"gated": data.get("gated", [])}, indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/issues",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return json.dumps({"gated": data.get("gated", [])}, indent=2)
 
 
 @mcp.tool()
@@ -363,15 +442,13 @@ async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offs
     params: dict = {"limit": limit, "offset": offset}
     if status:
         params["status"] = status
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs",
+        params=params,
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 3: Content browsing ---
@@ -386,24 +463,23 @@ async def list_domains(limit: int = 50, offset: int = 0) -> str:
         offset: Number of results to skip (default 0)
     """
     _require_scope(SCOPE_READ)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains",
-            params={"limit": limit, "offset": offset},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains",
+        params={"limit": limit, "offset": offset},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
 async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
-    """List the main topics covered by a domain's knowledge base.
+    """List the stored topics covered by a domain's knowledge base.
 
     Returns topic areas with belief counts, giving a quick overview
     of what the domain covers. Use this before searching to understand
-    the knowledge base structure.
+    the knowledge base structure. This is a pure read — if no topics have
+    been generated yet the list is empty.
 
     Args:
         domain: Domain name or UUID
@@ -412,32 +488,13 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    params: dict = {"limit": limit, "offset": offset}
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/topics",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("items"):
-            gen = await client.post(
-                f"{BASE_URL}/api/domains/{pid}/topics/generate",
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            gen.raise_for_status()
-            resp = await client.get(
-                f"{BASE_URL}/api/domains/{pid}/topics",
-                params=params,
-                headers=_headers(),
-                timeout=TIMEOUT,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        return json.dumps(data, indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/topics",
+        params={"limit": limit, "offset": offset},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -455,15 +512,13 @@ async def list_entries(topic: str = "", domain: str = "", limit: int = 50, offse
     params: dict = {"limit": limit, "offset": offset}
     if topic:
         params["topic"] = topic
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/entries",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/entries",
+        params=params,
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -476,14 +531,12 @@ async def get_entry(entry_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/entries/{entry_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/entries/{entry_id}",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -497,15 +550,13 @@ async def list_sources(domain: str, limit: int = 50, offset: int = 0) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/sources",
-            params={"limit": limit, "offset": offset},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/sources",
+        params={"limit": limit, "offset": offset},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -518,14 +569,12 @@ async def get_source(slug: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/sources/{slug}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/sources/{slug}",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -543,15 +592,13 @@ async def list_summaries(topic: str = "", domain: str = "", limit: int = 50, off
     params: dict = {"limit": limit, "offset": offset}
     if topic:
         params["topic"] = topic
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/summaries",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/summaries",
+        params=params,
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 # --- Tier 4: Proposals ---
@@ -570,19 +617,17 @@ async def propose_belief(text: str, domain: str, rationale: str = "") -> str:
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
-            json={
-                "proposal_type": "add",
-                "proposed_text": text,
-                "rationale": rationale or None,
-            },
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().post(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
+        json={
+            "proposal_type": "add",
+            "proposed_text": text,
+            "rationale": rationale or None,
+        },
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -598,19 +643,17 @@ async def propose_retraction(node_id: str, domain: str, rationale: str = "") -> 
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
-            json={
-                "proposal_type": "retract",
-                "target_node_id": node_id,
-                "rationale": rationale or None,
-            },
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().post(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/propose",
+        json={
+            "proposal_type": "retract",
+            "target_node_id": node_id,
+            "rationale": rationale or None,
+        },
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -628,15 +671,13 @@ async def list_proposals(domain: str, status: str = "pending", limit: int = 50, 
     params: dict = {"limit": limit, "offset": offset}
     if status:
         params["status"] = status
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed",
-            params=params,
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/proposed",
+        params=params,
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -649,16 +690,14 @@ async def get_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_PROPOSE, SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        if resp.status_code == 404:
-            return json.dumps({"error": "Proposal not found", "id": proposal_id})
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        headers=_headers(),
+    )
+    if resp.status_code == 404:
+        return json.dumps({"error": "Proposal not found", "id": proposal_id})
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -675,15 +714,13 @@ async def accept_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.put(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            json={"status": "approved"},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().put(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        json={"status": "approved"},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -697,15 +734,13 @@ async def reject_proposal(proposal_id: str, domain: str, reason: str = "") -> st
     """
     _require_scope(SCOPE_REVIEW)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.put(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            json={"status": "rejected", "review_notes": reason or None},
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().put(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        json={"status": "rejected", "review_notes": reason or None},
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -718,14 +753,12 @@ async def withdraw_proposal(proposal_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_PROPOSE)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.delete(
-            f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().delete(
+        f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
 
 
 @mcp.tool()
@@ -738,11 +771,9 @@ async def get_summary(summary_id: str, domain: str) -> str:
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{BASE_URL}/api/domains/{pid}/summaries/{summary_id}",
-            headers=_headers(),
-            timeout=TIMEOUT,
-        )
-        resp.raise_for_status()
-        return json.dumps(resp.json(), indent=2)
+    resp = await _shared_client().get(
+        f"{BASE_URL}/api/domains/{pid}/summaries/{summary_id}",
+        headers=_headers(),
+    )
+    resp.raise_for_status()
+    return json.dumps(resp.json(), indent=2)
