@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from eval.scoring import MCScore, OpenEndedScore, judge_open_ended, score_mc
-from eval.systems import ClaudeCodeDriver, DriverResponse, ExpertServiceDriver
+from eval.systems import ClaudeCodeDriver, ExpertServiceDriver
 
 
 @dataclass
