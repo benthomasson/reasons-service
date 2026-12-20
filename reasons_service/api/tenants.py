@@ -1,17 +1,19 @@
 """Tenant management API."""
 
+import asyncio
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reasons_service.auth import verify_auth
 from reasons_service.audit import audit_log, fire_audit
 from reasons_service.db.connection import get_session
-from reasons_service.db.models import Tenant, TenantMember, User
+from reasons_service.db.models import Domain, DomainMember, Entry, Source, Tenant, TenantMember, User
 from reasons_service.rbac import Action, UserInfo, has_permission
+from reasons_service.rms import api as rms_api
 
 router = APIRouter(prefix="/api/tenants", tags=["tenants"])
 
@@ -124,6 +126,87 @@ async def get_tenant(
         "type": tenant.type,
         "public": tenant.public,
         "your_role": member or ("admin" if user.role == "admin" else "reader"),
+    }
+
+
+@router.get("/{tenant_id}/domains")
+async def get_tenant_domains(
+    tenant_id: str,
+    user: UserInfo = Depends(verify_auth),
+    session: AsyncSession = Depends(get_session),
+):
+    """Aggregation view for an organizational EEM: every domain in the tenant
+    with per-domain counts plus tenant-wide totals."""
+    result = await session.execute(select(Tenant).where(Tenant.id == tenant_id))
+    tenant = result.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    membership = await session.execute(
+        select(TenantMember.role).where(
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.user_email == user.identity,
+        )
+    )
+    member = membership.scalar_one_or_none()
+
+    if not member and not tenant.public and user.role != "admin":
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    domains_result = await session.execute(
+        select(Domain).where(Domain.tenant_id == tenant_id).order_by(Domain.created_at.desc())
+    )
+    domains = domains_result.scalars().all()
+
+    # Respect domain-level access control: members_only domains are only
+    # visible in the aggregation to users who are members of the domain.
+    visible_domains = []
+    for d in domains:
+        if d.members_only and user.role != "admin" and user.identity not in ("api", "dev", "public"):
+            member_of_domain = await session.execute(
+                select(DomainMember.id).where(
+                    DomainMember.domain_id == d.id,
+                    DomainMember.user_email == user.identity,
+                )
+            )
+            if not member_of_domain.scalar_one_or_none():
+                continue
+        visible_domains.append(d)
+
+    items = []
+    totals = {"domains": 0, "sources": 0, "entries": 0, "beliefs": 0}
+    for d in visible_domains:
+        source_count = await session.scalar(
+            select(func.count()).select_from(Source).where(Source.domain_id == d.id)
+        ) or 0
+        entry_count = await session.scalar(
+            select(func.count()).select_from(Entry).where(Entry.domain_id == d.id)
+        ) or 0
+        belief_count = await asyncio.to_thread(rms_api.count_beliefs, d.id, "IN") or 0
+        items.append({
+            "id": str(d.id),
+            "name": d.name,
+            "description": d.description,
+            "public": d.public,
+            "members_only": d.members_only,
+            "source_count": source_count,
+            "entry_count": entry_count,
+            "belief_count": belief_count,
+        })
+        totals["domains"] += 1
+        totals["sources"] += source_count
+        totals["entries"] += entry_count
+        totals["beliefs"] += belief_count
+
+    return {
+        "id": tenant.id,
+        "name": tenant.name,
+        "display_name": tenant.display_name,
+        "type": tenant.type,
+        "public": tenant.public,
+        "your_role": member or ("admin" if user.role == "admin" else "reader"),
+        "items": items,
+        "totals": totals,
     }
 
 

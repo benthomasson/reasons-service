@@ -259,7 +259,8 @@ async def resolve_domain_role(
 
     Runs after verify_auth. Always checks domain membership — if a
     DomainMember record exists, uses the domain-scoped role/tags.
-    Falls back to global role for non-members on open domains.
+    Non-members must be able to see the domain (public domain in a public
+    tenant, or a member of the domain's tenant) or they get a 404.
     """
     user: UserInfo = request.state.user
     domain_id = request.path_params.get("domain_id")
@@ -279,11 +280,13 @@ async def resolve_domain_role(
         if "*" not in api_key_domain_ids and str(domain_id) not in api_key_domain_ids:
             raise HTTPException(status_code=403, detail="API key not authorized for this domain")
 
-    from reasons_service.db.models import Domain, DomainMember
+    from reasons_service.db.models import Domain, DomainMember, Tenant, TenantMember
     from uuid import UUID
 
     result = await session.execute(
-        select(Domain.members_only, Domain.public).where(Domain.id == UUID(str(domain_id)))
+        select(Domain.members_only, Domain.public, Domain.tenant_id, Tenant.public.label("tenant_public"))
+        .outerjoin(Tenant, Domain.tenant_id == Tenant.id)
+        .where(Domain.id == UUID(str(domain_id)))
     )
     row = result.first()
     if not row:
@@ -314,6 +317,24 @@ async def resolve_domain_role(
             status_code=403,
             detail="You are not a member of this domain",
         )
+
+    # Domain-level access control: non-members can only reach domains that
+    # are explicitly public (in a public tenant), or that live in a tenant
+    # they belong to.
+    if row.public and row.tenant_public:
+        return user
+
+    if not row.tenant_id:
+        raise HTTPException(status_code=404, detail="Domain not found")
+
+    tenant_member = await session.execute(
+        select(TenantMember.id).where(
+            TenantMember.tenant_id == row.tenant_id,
+            TenantMember.user_email == user.identity,
+        )
+    )
+    if not tenant_member.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Domain not found")
 
     return user
 
