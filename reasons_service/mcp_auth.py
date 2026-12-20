@@ -179,10 +179,19 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        """Load a valid (non-expired) access token, or None.
+
+        Expiry is enforced here — the single enforcement point shared by the
+        SDK bearer middleware on /mcp and auth.py:_verify_mcp_access_token
+        on /api/*, so both paths apply identical expiry semantics.
+        """
         async with async_session() as session:
             row = await session.get(McpAccessToken, token)
             if row:
-                return _access_token_from_row(row)
+                access = _access_token_from_row(row)
+                if access.expires_at and access.expires_at <= time.time():
+                    return None
+                return access
         return None
 
     async def load_refresh_token(

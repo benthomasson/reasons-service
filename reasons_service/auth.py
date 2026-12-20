@@ -174,8 +174,12 @@ async def _verify_google_id_token(token: str) -> str | None:
 
 
 async def _verify_mcp_access_token(token: str) -> str | None:
-    """Check if the token is a valid MCP access token. Returns email or None."""
-    import time
+    """Check if the token is a valid MCP access token. Returns email or None.
+
+    Expiry is enforced centrally by the provider's load_access_token —
+    the same enforcement point used by the /mcp SDK middleware — so no
+    separate expiry check is needed here.
+    """
     from reasons_service.mcp import _provider
 
     if not _provider:
@@ -183,8 +187,6 @@ async def _verify_mcp_access_token(token: str) -> str | None:
 
     access = await _provider.load_access_token(token)
     if not access:
-        return None
-    if access.expires_at and access.expires_at <= time.time():
         return None
     return access.subject
 
