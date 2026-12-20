@@ -109,7 +109,21 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 ))
             await session.commit()
 
+    def _prune_expired_auth_codes(self, now: float | None = None) -> None:
+        """Drop abandoned or expired authorization codes from the in-memory store.
+
+        Codes are only otherwise removed when they are exchanged, so without
+        this sweep any code that is issued but never redeemed (or that simply
+        expires) would accumulate in ``_auth_codes`` indefinitely.
+        """
+        if now is None:
+            now = time.time()
+        expired = [code for code, entry in self._auth_codes.items() if entry.expires_at <= now]
+        for code in expired:
+            self._auth_codes.pop(code, None)
+
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        self._prune_expired_auth_codes()
         state = secrets.token_urlsafe(32)
         self._pending_auth[state] = {
             "params": params,
@@ -130,6 +144,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
+        self._prune_expired_auth_codes()
         code = self._auth_codes.get(authorization_code)
         if code and code.client_id == client.client_id and code.expires_at > time.time():
             return code
@@ -147,6 +162,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
+        self._prune_expired_auth_codes()
         self._auth_codes.pop(authorization_code.code, None)
 
         scopes = self._validate_scopes(authorization_code.scopes)
