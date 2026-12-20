@@ -26,6 +26,11 @@ from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
 
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
 
+ACCESS_TOKEN_TTL = 86400  # seconds (24 hours)
+# Refresh tokens must outlive the access tokens they rotate, so the lifetime
+# is a longer window during which the client can obtain new access tokens.
+REFRESH_TOKEN_TTL = 30 * 86400  # seconds (30 days)
+
 
 class _OpenClient(OAuthClientInformationFull):
     """Client that accepts any redirect_uri. Used for auto-registered clients
@@ -152,7 +157,8 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         scopes = self._validate_scopes(authorization_code.scopes)
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + 86400
+        expires_at = int(time.time()) + ACCESS_TOKEN_TTL
+        refresh_expires_at = int(time.time()) + REFRESH_TOKEN_TTL
 
         async with async_session() as session:
             session.add(McpAccessToken(
@@ -167,6 +173,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=refresh,
                 client_id=client.client_id,
                 scopes=scopes,
+                expires_at=refresh_expires_at,
                 subject=authorization_code.subject,
             ))
             await session.commit()
@@ -175,7 +182,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             access_token=access,
             refresh_token=refresh,
             token_type="Bearer",
-            expires_in=86400,
+            expires_in=ACCESS_TOKEN_TTL,
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
@@ -205,7 +212,8 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         validated_scopes = self._validate_scopes(effective)
         access = secrets.token_urlsafe(32)
         new_refresh = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + 86400
+        expires_at = int(time.time()) + ACCESS_TOKEN_TTL
+        refresh_expires_at = int(time.time()) + REFRESH_TOKEN_TTL
 
         async with async_session() as session:
             # Delete old refresh token
@@ -231,6 +239,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=new_refresh,
                 client_id=client.client_id,
                 scopes=validated_scopes,
+                expires_at=refresh_expires_at,
                 subject=refresh_token.subject,
             ))
             await session.commit()
@@ -239,7 +248,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             access_token=access,
             refresh_token=new_refresh,
             token_type="Bearer",
-            expires_in=86400,
+            expires_in=ACCESS_TOKEN_TTL,
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
