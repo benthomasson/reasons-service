@@ -1,7 +1,7 @@
 """MCP server mounted at /mcp — exposes reasons-service tools over streamable HTTP."""
 
-import base64
 import json
+import logging
 import secrets
 import time
 
@@ -13,6 +13,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from reasons_service.config import settings
+
+logger = logging.getLogger(__name__)
 
 SCOPE_READ = "reasons:read"
 SCOPE_PROPOSE = "reasons:propose"
@@ -98,18 +100,21 @@ if _provider:
         google_tokens = resp.json()
         id_token = google_tokens.get("id_token", "")
 
-        # Decode Google ID token payload (base64url, no signature verification needed
-        # since we just got it directly from Google's token endpoint over HTTPS)
-        try:
-            payload = id_token.split(".")[1]
-            payload += "=" * (4 - len(payload) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload))
-        except Exception:
-            return HTMLResponse("Failed to decode Google ID token", status_code=502)
+        # Verify the Google ID token (signature, audience, expiry) before
+        # trusting its claims — decoding the payload locally would let a
+        # forged token impersonate any user.
+        from reasons_service.auth import _verify_google_id_token
 
-        email = claims.get("email", "").strip().lower()
-        if not email or not claims.get("email_verified", False):
-            return HTMLResponse("Email not verified by Google", status_code=403)
+        if not id_token:
+            return HTMLResponse("Google response missing ID token", status_code=502)
+        try:
+            email = await _verify_google_id_token(id_token)
+        except Exception:
+            logger.exception("Failed to verify Google ID token")
+            email = None
+        if not email:
+            return HTMLResponse("Failed to verify Google ID token", status_code=502)
+        email = email.strip().lower()
 
         # Verify user exists in database (auto-register as reader if enabled)
         from sqlalchemy import select
