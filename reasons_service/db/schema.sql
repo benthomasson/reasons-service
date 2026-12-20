@@ -381,6 +381,8 @@ CREATE INDEX IF NOT EXISTS idx_rms_justifications_antecedents ON rms_justificati
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_outlist ON rms_justifications USING gin(outlist);
 CREATE INDEX IF NOT EXISTS idx_pipeline_domain ON pipeline_runs(domain_id);
 CREATE INDEX IF NOT EXISTS idx_embeddings_domain ON embeddings(domain_id);
+CREATE INDEX IF NOT EXISTS idx_embeddings_hnsw ON embeddings
+    USING hnsw(embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS idx_entry_sources_entry ON entry_sources(entry_id, entry_domain_id);
 CREATE INDEX IF NOT EXISTS idx_entry_sources_source ON entry_sources(source_id);
 CREATE INDEX IF NOT EXISTS idx_summaries_domain ON summaries(domain_id);

@@ -807,20 +807,24 @@ async def deep_search(
     Runs the same retrieval strategy as the LLM-powered /ask endpoint:
     1. TMS belief search with IDF re-ranking (20 results)
     2. Source chunk FTS with IDF re-ranking (10 results)
+    3. Indexed vector search over the embeddings table (10 results,
+       pgvector only — empty on SQLite)
 
     Returns pre-ranked, pre-formatted results ready for client-side synthesis.
     """
-    from reasons_service.db.search import quick_belief_search, search_source_chunks
+    from reasons_service.db.search import quick_belief_search, search_embeddings, search_source_chunks
 
-    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources) = await asyncio.gather(
+    (belief_ctx, belief_sources), (chunk_ctx, chunk_sources), (vector_ctx, vector_sources) = await asyncio.gather(
         asyncio.to_thread(quick_belief_search, domain_id, q, 20),
         asyncio.to_thread(search_source_chunks, domain_id, q, 10),
+        asyncio.to_thread(search_embeddings, domain_id, q, 10),
     )
 
     return {
         "query": q,
         "belief_context": belief_ctx,
         "chunk_context": chunk_ctx,
+        "vector_context": vector_ctx,
         "beliefs": [
             {"cite_key": s.cite_key, "label": s.label, "slug": s.slug,
              "url": s.url, "category": s.category}
@@ -831,8 +835,14 @@ async def deep_search(
              "url": s.url, "category": s.category}
             for s in chunk_sources
         ],
+        "vector": [
+            {"cite_key": s.cite_key, "label": s.label, "slug": s.slug,
+             "url": s.url, "category": s.category}
+            for s in vector_sources
+        ],
         "belief_count": len(belief_sources),
         "source_count": len(chunk_sources),
+        "vector_count": len(vector_sources),
     }
 
 

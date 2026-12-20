@@ -440,6 +440,14 @@ if _has_pgvector:
 
     class Embedding(Base):
         __tablename__ = "embeddings"
+        __table_args__ = (
+            Index(
+                "idx_embeddings_hnsw",
+                "embedding",
+                postgresql_ops={"embedding": "vector_cosine_ops"},
+                postgresql_using="hnsw",
+            ),
+        )
 
         id = Column(Integer, primary_key=True, autoincrement=True)
         domain_id = Column(Uuid(as_uuid=True), ForeignKey("domains.id", ondelete="CASCADE"), nullable=False)

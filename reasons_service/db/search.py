@@ -2,7 +2,8 @@
 
 Returns SQL fragments and parameters so callers can build raw SQL queries
 that work on both backends.  Also provides IDF re-ranking and high-level
-search helpers used by the API endpoints.
+search helpers used by the API endpoints, plus the indexed pgvector
+vector-search path (search_embeddings).
 """
 
 import math
@@ -175,6 +176,50 @@ def _source_title_from_path(path: str) -> str:
     name = re.sub(r'\.(md|json|txt|yaml|yml)$', '', name)
     name = name.replace("-", " ").replace("_", " ")
     return name.strip().title()
+
+
+# ---------------------------------------------------------------------------
+# Vector (pgvector) search path
+# ---------------------------------------------------------------------------
+
+
+def search_embeddings(domain_id: UUID, query: str, limit: int = 10) -> tuple[str, list[SourceRef]]:
+    """Indexed vector search over the embeddings table, formatted for context.
+
+    Embeds the query and searches the pgvector HNSW index via cosine
+    distance. Returns (context_string, source_refs) matching the shape of
+    quick_belief_search / search_source_chunks. Returns ("", []) when the
+    vector path is unavailable (SQLite, missing pgvector/fastembed) so
+    callers can combine it with the FTS paths unconditionally.
+    """
+    if settings.db_backend == "sqlite":
+        return "", []
+
+    from reasons_service import embeddings
+
+    try:
+        rows = embeddings.vector_search(domain_id, query, limit)
+    except Exception:
+        # Any pgvector/embedding failure must not break the FTS paths.
+        return "", []
+
+    if not rows:
+        return "", []
+
+    parts = []
+    sources = []
+    for i, r in enumerate(rows, 1):
+        label = r["label"] or r["source_id"]
+        parts.append(f"[{i}] {r['source_table']}:{r['source_id']} — {label}")
+        rid = f"{r['source_table']}:{r['source_id']}"
+        sources.append(SourceRef(
+            label=f'"{label}"',
+            slug=rid,
+            url="",
+            category="Supporting",
+            cite_key=rid,
+        ))
+    return "\n".join(parts), sources
 
 
 def quick_belief_search(domain_id: UUID, question: str, limit: int = 10) -> tuple[str, list[SourceRef]]:
