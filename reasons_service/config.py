@@ -76,6 +76,24 @@ class Settings(BaseModel):
     rate_limit_admin: int = int(os.getenv("RATE_LIMIT_ADMIN", "0"))
     rate_limit_window: int = int(os.getenv("RATE_LIMIT_WINDOW", "60"))
 
+    @model_validator(mode="after")
+    def _require_both_google_credentials(self):
+        """Refuse to start with a partial Google OAuth configuration.
+
+        OAuth (web login and the MCP endpoint) is enabled only when both
+        GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set. Historically a
+        partially-configured pair silently disabled OAuth — including the
+        MCP endpoint's authentication — with no error or warning. Failing
+        fast here makes the misconfiguration visible instead of silent.
+        """
+        if bool(self.google_client_id) != bool(self.google_client_secret):
+            raise ValueError(
+                "Partial Google OAuth configuration: "
+                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must both be set "
+                "(or both unset to run without OAuth)."
+            )
+        return self
+
     @property
     def llm_enabled(self) -> bool:
         """Whether LLM-powered endpoints (chat, ask+synthesis, pipelines) are enabled.
