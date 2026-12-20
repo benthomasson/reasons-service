@@ -93,7 +93,11 @@ def find_sources(sources_dir: Path, cluster: str) -> list[dict]:
 
     for md_file in sorted(sources_dir.rglob("*.md")):
         content = md_file.read_text()
-        slug = f"{cluster}/{md_file.stem}"
+        # Slug is "<cluster>/<relative path without suffix>" so identical
+        # filenames in different subdirectories do not collide within a
+        # cluster. Flat layouts keep the bare "<cluster>/<stem>" form.
+        rel_path = md_file.relative_to(sources_dir).with_suffix("")
+        slug = f"{cluster}/{rel_path.as_posix()}"
 
         # Extract URL from YAML frontmatter (supports both source: and source_url:)
         url = None

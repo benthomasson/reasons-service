@@ -20,6 +20,14 @@ import httpx
 DEFAULT_BASE_URL = "http://localhost:8000"
 
 
+def warn_missing_dir(kind: str, path: Path) -> None:
+    """Warn (stderr) when an expected repo directory is missing.
+
+    A missing directory previously produced zero imports for that category
+    with no warning, silently leaving part of the knowledge base out.
+    """
+    print(f"WARNING: no {kind} directory at {path} — nothing imported for {kind}", file=sys.stderr)
+
 
 def find_sources(sources_dir: Path) -> list[dict]:
     """Find all source markdown files and parse them."""
@@ -27,14 +35,20 @@ def find_sources(sources_dir: Path) -> list[dict]:
 
     for md_file in sorted(sources_dir.rglob("*.md")):
         content = md_file.read_text()
-        slug = md_file.stem
+        # Slug is the path relative to sources_dir so identical filenames in
+        # different subdirectories do not collide ("product/strategy" vs
+        # "marketing/strategy"). Flat layouts keep the bare stem.
+        rel_path = md_file.relative_to(sources_dir).with_suffix("")
+        slug = rel_path.as_posix()
 
-        # Extract URL from YAML frontmatter
+        # Extract URL from YAML frontmatter (supports both source: and source_url:)
         url = None
         fm_match = re.match(r"^---\n(.*?)\n---\n", content, re.DOTALL)
         if fm_match:
             for line in fm_match.group(1).split("\n"):
-                if line.startswith("source:"):
+                if line.startswith("source_url:"):
+                    url = line.replace("source_url:", "").strip()
+                elif line.startswith("source:") and not line.startswith("source_id:"):
                     url = line.replace("source:", "").strip()
 
         # Count words (excluding frontmatter)
@@ -163,7 +177,7 @@ def main():
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
     else:
-        print(f"No sources directory at {sources_dir}")
+        warn_missing_dir("sources", sources_dir)
 
     # 3. Import entries
     entries_dir = repo / "entries"
@@ -182,7 +196,7 @@ def main():
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
     else:
-        print(f"No entries directory at {entries_dir}")
+        warn_missing_dir("entries", entries_dir)
 
     # 4. Import summaries
     summaries_dir = repo / "summaries"
@@ -201,7 +215,7 @@ def main():
         else:
             print(f"  Error: {resp.status_code} {resp.text}")
     else:
-        print(f"No summaries directory at {summaries_dir}")
+        warn_missing_dir("summaries", summaries_dir)
 
     # Summary
     resp = client.get(f"/api/domains/{domain_id}")
