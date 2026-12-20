@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class Settings(BaseModel):
@@ -64,8 +64,25 @@ class Settings(BaseModel):
     google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
     secret_key: str = os.getenv("SECRET_KEY", "dev-insecure-key")
     api_key: str = os.getenv("REASONS_SERVICE_API_KEY", os.getenv("EXPERT_SERVICE_API_KEY", ""))
-    mcp_issuer_url: str = os.getenv("MCP_ISSUER_URL", "https://reasons.reasonsforge.com/mcp")
+    mcp_issuer_url: str = Field(
+        default=os.getenv("MCP_ISSUER_URL", "https://reasons.reasonsforge.com/mcp"),
+        validate_default=True,
+    )
     mcp_base_url: str = os.getenv("MCP_BASE_URL", "http://localhost:8000")
+
+    @field_validator("mcp_issuer_url")
+    @classmethod
+    def _strip_trailing_slash(cls, value: str) -> str:
+        """Canonicalize the issuer URL so it can be safely used as a prefix.
+
+        The value feeds the OAuth issuer/resource-server URL and the callback
+        URL prefix (e.g. ``f"{settings.mcp_issuer_url}/oauth/callback"``), so a
+        trailing slash would produce double slashes and mismatched redirects.
+        ``validate_default=True`` on the field is required because the value
+        comes from the environment via a computed default.
+        """
+        return value.rstrip("/")
+
     public_registration: bool = os.getenv("REASONS_PUBLIC_REGISTRATION", "false").lower() in ("true", "1", "yes")
     # Rate limiting
     rate_limit_enabled: bool = os.getenv("RATE_LIMIT_ENABLED", "true").lower() in ("true", "1", "yes")
