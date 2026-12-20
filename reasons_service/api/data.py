@@ -24,6 +24,8 @@ from reasons_service.rms import api as rms_api
 router = APIRouter(prefix="/api/domains/{domain_id}", tags=["data"])
 
 MAX_PAGE_LIMIT = 1000
+MAX_BATCH_NODES = 25
+MAX_NEIGHBORHOOD_DEPTH = 3
 
 
 def _clamp_pagination(limit: int, offset: int) -> tuple[int, int]:
@@ -260,6 +262,47 @@ async def beliefs_status(domain_id: UUID, user: UserInfo = Depends(verify_auth_o
     return result
 
 
+@router.get("/stats")
+async def domain_stats(
+    domain_id: UUID,
+    session: AsyncSession = Depends(get_session),
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """Aggregate domain counts in a single round trip.
+
+    Replaces the agent pattern of issuing several list calls just to learn
+    how large a knowledge base is (each of which costs an auth lookup and
+    an unbounded read).
+    """
+    source_count = await session.scalar(
+        select(func.count()).select_from(Source).where(Source.domain_id == domain_id)
+    ) or 0
+    entry_count = await session.scalar(
+        select(func.count()).select_from(Entry).where(Entry.domain_id == domain_id)
+    ) or 0
+    summary_count = await session.scalar(
+        select(func.count()).select_from(Summary).where(Summary.domain_id == domain_id)
+    ) or 0
+    pending_proposals = await session.scalar(
+        select(func.count()).select_from(Proposal).where(
+            Proposal.domain_id == domain_id, Proposal.status == "pending"
+        )
+    ) or 0
+    beliefs_in = await asyncio.to_thread(rms_api.count_beliefs, domain_id, "IN", user.visible_tags)
+    beliefs_out = await asyncio.to_thread(rms_api.count_beliefs, domain_id, "OUT", user.visible_tags)
+    nogoods = await asyncio.to_thread(rms_api.count_nogoods, domain_id)
+    return {
+        "domain_id": str(domain_id),
+        "source_count": source_count,
+        "entry_count": entry_count,
+        "summary_count": summary_count,
+        "pending_proposals": pending_proposals,
+        "beliefs_in": beliefs_in,
+        "beliefs_out": beliefs_out,
+        "nogoods": nogoods,
+    }
+
+
 @router.get("/issues")
 async def find_issues(domain_id: UUID, user: UserInfo = Depends(verify_auth_or_public)):
     """Find issues in the belief network: gated beliefs and negative candidates."""
@@ -270,6 +313,120 @@ async def find_issues(domain_id: UUID, user: UserInfo = Depends(verify_auth_or_p
 
 
 # --- Proposal endpoints (must be before /beliefs/{node_id} to avoid path capture) ---
+
+
+def _node_result(domain_id: UUID, node_id: str, visible_to, fn) -> dict:
+    """Run an rms_api node read, mapping lookup/permission failures to error markers.
+
+    Used by batch/neighborhood reads so that one missing or filtered node does
+    not fail the whole request (agents would otherwise re-issue per-node calls).
+    """
+    try:
+        return fn(domain_id, node_id, visible_to=visible_to)
+    except KeyError:
+        return {"id": node_id, "error": "not found"}
+    except PermissionError:
+        return {"id": node_id, "error": "access denied"}
+
+
+def _batch_nodes(domain_id: UUID, node_ids: list[str], visible_to) -> list[dict]:
+    """Fetch several nodes with a single network/dispatch entry point."""
+    return [_node_result(domain_id, nid, visible_to, rms_api.show_node) for nid in node_ids]
+
+
+@router.get("/beliefs/batch")
+async def get_beliefs_batch(
+    domain_id: UUID,
+    node_ids: str = Query(..., description="Comma-separated belief IDs"),
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """Fetch many beliefs in one request.
+
+    Replaces the agent pattern of one `get_belief` call per node (each costing
+    a fresh connection, an auth lookup, and a full round trip).
+    """
+    requested = [nid.strip() for nid in node_ids.split(",") if nid.strip()]
+    if not requested:
+        raise HTTPException(status_code=422, detail="node_ids must contain at least one ID")
+    if len(requested) > MAX_BATCH_NODES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"node_ids accepts at most {MAX_BATCH_NODES} IDs per request",
+        )
+    nodes = await asyncio.to_thread(_batch_nodes, domain_id, requested, user.visible_tags)
+    found = sum(1 for n in nodes if "error" not in n)
+    return {"items": nodes, "requested": len(requested), "found": found}
+
+
+@router.get("/beliefs/{node_id}/neighborhood")
+async def belief_neighborhood(
+    domain_id: UUID,
+    node_id: str,
+    depth: int = 1,
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """A belief plus its justification antecedents and dependents, in one call.
+
+    Replaces the agent pattern of fetching a belief and then one call per
+    antecedent/dependent to assemble context.
+    """
+    depth = max(1, min(depth, MAX_NEIGHBORHOOD_DEPTH))
+    center = _node_result(domain_id, node_id, user.visible_tags, rms_api.show_node)
+    if "error" in center:
+        return center
+    center_dependents = set(center.get("dependents", []))
+    visited = {node_id}
+    antecedents: list[dict] = []
+    dependents: list[dict] = []
+    frontier: list[dict] = [center]
+    for _ in range(depth):
+        next_frontier: set[str] = set()
+        for node in frontier:
+            for j in node.get("justifications", []):
+                for ref in list(j.get("antecedents", [])) + list(j.get("outlist", [])):
+                    if ref not in visited:
+                        visited.add(ref)
+                        next_frontier.add(ref)
+            for dep in node.get("dependents", []):
+                if dep not in visited:
+                    visited.add(dep)
+                    next_frontier.add(dep)
+        if not next_frontier:
+            break
+        fetched = await asyncio.to_thread(_batch_nodes, domain_id, sorted(next_frontier), user.visible_tags)
+        frontier = []
+        for n in fetched:
+            if "error" in n:
+                continue
+            if n["id"] in center_dependents:
+                dependents.append(n)
+            else:
+                antecedents.append(n)
+            frontier.append(n)
+    return {
+        "belief": center,
+        "antecedents": antecedents,
+        "dependents": dependents,
+        "depth": depth,
+    }
+
+
+@router.get("/beliefs/{node_id}/full")
+async def get_belief_full(
+    domain_id: UUID,
+    node_id: str,
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """A belief and its explanation together, in one request.
+
+    Decomposes the MCP `explain_belief` composite read (previously two REST
+    calls) into a single server-side read pair.
+    """
+    belief = _node_result(domain_id, node_id, user.visible_tags, rms_api.show_node)
+    if "error" in belief:
+        return belief
+    explanation = _node_result(domain_id, node_id, user.visible_tags, rms_api.explain_node)
+    return {"belief": belief, "explanation": explanation}
 
 
 async def _validate_tags(
