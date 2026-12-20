@@ -333,6 +333,38 @@ class McpRefreshToken(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class McpPendingAuth(Base):
+    """Pending MCP authorization keyed by OAuth state.
+
+    Stored in the database (not process memory) so the OAuth callback can be
+    served by any worker behind a load balancer.
+    """
+
+    __tablename__ = "mcp_pending_auth"
+
+    state = Column(String, primary_key=True)
+    params_json = Column(JSON, nullable=False)
+    client_id = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class McpAuthCode(Base):
+    """MCP authorization code.
+
+    Stored in the database (not process memory) so the token endpoint can
+    exchange a code issued by any worker.
+    """
+
+    __tablename__ = "mcp_auth_codes"
+    __table_args__ = (Index("ix_mcp_auth_codes_expires_at", "expires_at"),)
+
+    code = Column(String, primary_key=True)
+    code_data = Column(JSON, nullable=False)
+    client_id = Column(String, nullable=False)
+    expires_at = Column(Integer)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (

@@ -71,7 +71,7 @@ if _provider:
         if not code or not state:
             return HTMLResponse("Missing code or state parameter", status_code=400)
 
-        pending = _provider._pending_auth.pop(state, None)
+        pending = await _provider.pop_pending_auth(state)
         if not pending:
             return HTMLResponse("Invalid or expired state", status_code=400)
 
@@ -137,7 +137,7 @@ if _provider:
         from mcp.server.auth.provider import AuthorizationCode, construct_redirect_uri
 
         mcp_code = secrets.token_urlsafe(32)
-        _provider._auth_codes[mcp_code] = AuthorizationCode(
+        mcp_authorization_code = AuthorizationCode(
             code=mcp_code,
             scopes=mcp_params.scopes or [],
             expires_at=time.time() + 600,
@@ -148,6 +148,7 @@ if _provider:
             resource=mcp_params.resource,
             subject=email,
         )
+        await _provider.store_authorization_code(mcp_authorization_code)
 
         redirect_url = construct_redirect_uri(
             str(mcp_params.redirect_uri),

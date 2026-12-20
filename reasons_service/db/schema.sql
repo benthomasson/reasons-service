@@ -298,6 +298,25 @@ CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- MCP OAuth handshake state (shared across workers)
+CREATE TABLE IF NOT EXISTS mcp_pending_auth (
+    state TEXT PRIMARY KEY,
+    params_json JSONB NOT NULL,
+    client_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mcp_auth_codes (
+    code TEXT PRIMARY KEY,
+    code_data JSONB NOT NULL,
+    client_id TEXT NOT NULL,
+    expires_at INT,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ix_mcp_auth_codes_expires_at
+    ON mcp_auth_codes(expires_at);
+
 -- Audit log (append-only)
 CREATE TABLE IF NOT EXISTS audit_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
