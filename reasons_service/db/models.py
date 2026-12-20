@@ -313,10 +313,10 @@ class McpAccessToken(Base):
     __tablename__ = "mcp_access_tokens"
     __table_args__ = (Index("ix_mcp_access_tokens_client_subject", "client_id", "subject"),)
 
-    token = Column(String, primary_key=True)
+    token_hash = Column(String, primary_key=True)
     client_id = Column(String, nullable=False)
     scopes = Column(JSON, default=list)
-    expires_at = Column(Integer)
+    expires_at = Column(DateTime(timezone=True))
     resource = Column(String)
     subject = Column(String)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
