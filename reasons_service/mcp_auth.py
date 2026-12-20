@@ -18,7 +18,6 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from pydantic import AnyUrl
 from sqlalchemy import delete, select
 
 from reasons_service.db.connection import async_session
@@ -27,22 +26,11 @@ from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
 
 
-class _OpenClient(OAuthClientInformationFull):
-    """Client that accepts any redirect_uri. Used for auto-registered clients
-    where we don't know the redirect URIs in advance."""
-
-    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        if redirect_uri is not None:
-            return redirect_uri
-        if self.redirect_uris and len(self.redirect_uris) == 1:
-            return self.redirect_uris[0]
-        from mcp.shared.auth import InvalidRedirectUriError
-        raise InvalidRedirectUriError("redirect_uri must be specified")
-
-
 def _client_from_row(row: McpClient) -> OAuthClientInformationFull:
-    cls = _OpenClient if row.is_open else OAuthClientInformationFull
-    return cls.model_validate(row.client_data)
+    # Every client is validated strictly: redirect URIs must exactly match one
+    # of the URIs supplied at registration time. Legacy rows that were
+    # auto-registered as open clients are treated the same way.
+    return OAuthClientInformationFull.model_validate(row.client_data)
 
 
 def _access_token_from_row(row: McpAccessToken) -> AccessToken:
@@ -80,32 +68,21 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             row = await session.get(McpClient, client_id)
             if row:
                 return _client_from_row(row)
-
-        client = _OpenClient(
-            client_id=client_id,
-            redirect_uris=["https://placeholder.invalid/callback"],
-            token_endpoint_auth_method="none",
-        )
-        async with async_session() as session:
-            session.add(McpClient(
-                client_id=client_id,
-                client_data=client.model_dump(mode="json"),
-                is_open=True,
-            ))
-            await session.commit()
-        return client
+        # Unknown clients are NOT auto-registered: fabricating a client here
+        # would accept any redirect URI, defeating redirect_uri binding.
+        return None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         async with async_session() as session:
             row = await session.get(McpClient, client_info.client_id)
             if row:
                 row.client_data = client_info.model_dump(mode="json")
-                row.is_open = isinstance(client_info, _OpenClient)
+                row.is_open = False
             else:
                 session.add(McpClient(
                     client_id=client_info.client_id,
                     client_data=client_info.model_dump(mode="json"),
-                    is_open=isinstance(client_info, _OpenClient),
+                    is_open=False,
                 ))
             await session.commit()
 
