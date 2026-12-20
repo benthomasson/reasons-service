@@ -160,12 +160,27 @@ if _provider:
 # --- Helpers ---
 
 
+SERVICE_AUTH_HEADER = "X-Service-Authorization"
+
+
 def _headers() -> dict[str, str]:
+    """Build headers for internal REST calls.
+
+    The `Authorization` header always carries the delegated user's OAuth
+    token when one is present, falling back to the static service API key.
+    When both exist, the service credential is additionally surfaced under
+    `X-Service-Authorization` so downstream systems can audit both the
+    delegated user identity and the service identity instead of having the
+    service credential erased by the user token.
+    """
     from mcp.server.auth.middleware.auth_context import get_access_token
 
     access_token = get_access_token()
     if access_token:
-        return {"Authorization": f"Bearer {access_token.token}"}
+        headers = {"Authorization": f"Bearer {access_token.token}"}
+        if settings.api_key:
+            headers[SERVICE_AUTH_HEADER] = f"Bearer {settings.api_key}"
+        return headers
     if settings.api_key:
         return {"Authorization": f"Bearer {settings.api_key}"}
     return {}
