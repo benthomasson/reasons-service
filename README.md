@@ -59,10 +59,15 @@ The MCP server at `/mcp` exposes these tools to Claude Desktop and Claude Code:
 | `explain_belief` | Trace why a belief is IN or OUT |
 | `what_if` | Simulate retracting or asserting a belief |
 | `get_belief` | Full details for a specific belief |
+| `get_beliefs` | Batch-fetch details for up to 25 beliefs in one call |
+| `get_neighborhood` | Belief + explanation + retract cascade assembled in one call |
+| `get_belief_tags` | Access tags for a belief, including inherited tags |
+| `get_domain_stats` | Domain overview: counts, IN/OUT totals, topics, gated count |
 | `list_beliefs` | List beliefs with optional status filter |
 | `list_domains` | List available knowledge bases |
 | `list_topics` | Browse topic structure of a knowledge base |
 | `list_entries` | List analysis entries by topic |
+| `list_source_entries` | List analysis entries linked to a source |
 | `get_entry` | Read full entry content |
 
 Connect Claude Desktop by adding to your config:

@@ -95,10 +95,15 @@
         <tr><td><code>what_if</code></td><td>Simulate retracting or asserting a belief without modifying data</td></tr>
         <tr><td><code>find_issues</code></td><td>Find gated beliefs — OUT because an IN blocker appears in their unless-list</td></tr>
         <tr><td><code>get_belief</code></td><td>Full details for a specific belief including justifications and dependents</td></tr>
+        <tr><td><code>get_beliefs</code></td><td>Batch-fetch details for up to 25 beliefs in one call</td></tr>
+        <tr><td><code>get_neighborhood</code></td><td>Belief + explanation + retract cascade assembled in one call</td></tr>
+        <tr><td><code>get_belief_tags</code></td><td>Access tags for a belief, including inherited tags</td></tr>
+        <tr><td><code>get_domain_stats</code></td><td>Domain overview: counts, IN/OUT totals, topics, gated count</td></tr>
         <tr><td><code>list_beliefs</code></td><td>List beliefs with optional status filter (IN, OUT, or all)</td></tr>
         <tr><td><code>list_domains</code></td><td>List available knowledge bases with counts</td></tr>
         <tr><td><code>list_topics</code></td><td>Browse topic structure of a knowledge base</td></tr>
         <tr><td><code>list_entries</code></td><td>List analysis entries by topic</td></tr>
+        <tr><td><code>list_source_entries</code></td><td>List analysis entries linked to a source</td></tr>
         <tr><td><code>get_entry</code></td><td>Read the full content of an analysis entry</td></tr>
     </tbody>
 </table>

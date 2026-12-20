@@ -1,5 +1,6 @@
 """MCP server mounted at /mcp — exposes reasons-service tools over streamable HTTP."""
 
+import asyncio
 import base64
 import json
 import secrets
@@ -159,6 +160,11 @@ if _provider:
 
 # --- Helpers ---
 
+# Upper bound on how many internal REST requests a single MCP tool call may
+# fan out into. Composite agent-context reads are bounded so one MCP call can
+# never amplify into unbounded auth-database load (issue #182).
+MAX_FANOUT = 25
+
 
 def _headers() -> dict[str, str]:
     from mcp.server.auth.middleware.auth_context import get_access_token
@@ -196,6 +202,44 @@ async def _resolve(domain: str) -> str:
         )
         resp.raise_for_status()
         return resp.json()["id"]
+
+
+async def _get_json(client: httpx.AsyncClient, path: str, params: dict | None = None):
+    """GET a JSON payload from the internal REST API, returning an error object on 404.
+
+    Individual lookups inside composite agent-context reads are isolated:
+    one missing belief does not fail the whole batch (issue #182).
+    """
+    resp = await client.get(
+        f"{BASE_URL}/api/domains/{path}",
+        params=params,
+        headers=_headers(),
+        timeout=TIMEOUT,
+    )
+    if resp.status_code == 404:
+        return {"error": "Not found"}
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def _gather_json(
+    client: httpx.AsyncClient,
+    requests: list,
+) -> list:
+    """Run several internal REST GETs concurrently over one shared client.
+
+    Composite agent-context assembly is latency-bound, not throughput-bound:
+    concurrent requests bound wall-clock time so a composite read stays well
+    inside the stateless-JSON tool timeout (issue #182).
+    """
+    responses = await asyncio.gather(*requests, return_exceptions=True)
+    results = []
+    for r in responses:
+        if isinstance(r, Exception):
+            results.append({"error": str(r)})
+        else:
+            results.append(r)
+    return results
 
 
 # --- Tier 1: Core knowledge access ---
@@ -325,6 +369,138 @@ async def get_belief(node_id: str, domain: str) -> str:
 
 
 @mcp.tool()
+async def get_beliefs(node_ids: list[str], domain: str) -> str:
+    """Fetch full details for multiple beliefs in one call.
+
+    Batch alternative to repeated get_belief calls when assembling agent
+    context for a known set of belief IDs (up to 25 per call). Results are
+    returned in the same order as the requested IDs; lookups that fail are
+    reported inline as {"error": ...} entries rather than failing the batch.
+
+    Args:
+        node_ids: The belief IDs to fetch (max 25)
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    ids = list(dict.fromkeys(node_ids))[:MAX_FANOUT]
+    async with httpx.AsyncClient() as client:
+        results = await _gather_json(
+            client,
+            [_get_json(client, f"{pid}/beliefs/{node_id}") for node_id in ids],
+        )
+    return json.dumps(
+        {"requested": len(ids), "items": results},
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def get_belief_tags(node_id: str, domain: str) -> str:
+    """Get the access tags for a belief, including tags inherited from its dependencies.
+
+    Args:
+        node_id: The belief ID
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
+            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/tags",
+            headers=_headers(),
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_neighborhood(node_id: str, domain: str, depth: int = 1) -> str:
+    """Assemble the local context around a belief in one call.
+
+    Returns the belief itself, its justification-chain explanation
+    (antecedents and unless-list blockers), and the cascade impact of
+    retracting or asserting it. This replaces the get_belief +
+    explain_belief + what_if round-trips agents previously had to assemble
+    manually to understand a belief's neighborhood.
+
+    Args:
+        node_id: The belief ID
+        domain: Domain name or UUID
+        depth: Reserved for future multi-hop traversal; currently 1
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        belief, explanation, cascade = await asyncio.gather(
+            _get_json(client, f"{pid}/beliefs/{node_id}"),
+            _get_json(client, f"{pid}/beliefs/{node_id}/explain"),
+            _get_json(
+                client,
+                f"{pid}/beliefs/{node_id}/what-if",
+                params={"action": "retract"},
+            ),
+        )
+    return json.dumps(
+        {
+            "belief": belief,
+            "explanation": explanation,
+            "what_if_retract": cascade,
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def get_domain_stats(domain: str) -> str:
+    """Get a domain's overview statistics in one call.
+
+    Combines domain counts (sources, entries, beliefs), IN/OUT belief
+    totals, topic distribution, and active blocker (gated belief) count —
+    the orientation data an agent needs before searching, without separate
+    list_domains + list_topics + find_issues calls.
+
+    Args:
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        overview, in_beliefs, out_beliefs, topics, gated = await asyncio.gather(
+            _get_json(client, f"{pid}"),
+            _get_json(client, f"{pid}/beliefs", params={"status": "IN", "limit": 1}),
+            _get_json(client, f"{pid}/beliefs", params={"status": "OUT", "limit": 1}),
+            _get_json(client, f"{pid}/topics", params={"limit": 20}),
+            _get_json(client, f"{pid}/issues"),
+        )
+    topics_items = (topics or {}).get("items", [])
+    return json.dumps(
+        {
+            "domain": {
+                "id": (overview or {}).get("id", pid),
+                "name": (overview or {}).get("name"),
+                "description": (overview or {}).get("description"),
+            },
+            "counts": {
+                "sources": (overview or {}).get("source_count"),
+                "entries": (overview or {}).get("entry_count"),
+                "beliefs_total": (overview or {}).get("belief_count"),
+                "beliefs_in": (in_beliefs or {}).get("total"),
+                "beliefs_out": (out_beliefs or {}).get("total"),
+            },
+            "topics": [
+                {"name": t.get("name"), "belief_count": t.get("belief_count")}
+                for t in topics_items
+                if isinstance(t, dict)
+            ],
+            "gated_count": len((gated or {}).get("gated", []) or []),
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
 async def find_issues(domain: str) -> str:
     """Find gated beliefs — beliefs that are OUT because an IN blocker appears in their unless-list.
 
@@ -398,17 +574,22 @@ async def list_domains(limit: int = 50, offset: int = 0) -> str:
 
 
 @mcp.tool()
-async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
+async def list_topics(domain: str, limit: int = 50, offset: int = 0, generate: bool = False) -> str:
     """List the main topics covered by a domain's knowledge base.
 
     Returns topic areas with belief counts, giving a quick overview
     of what the domain covers. Use this before searching to understand
     the knowledge base structure.
 
+    This is a pure read: if a domain has no stored topics, an empty list is
+    returned. Pass generate=True to derive topics from belief IDs first (a
+    write operation that requires editor permission).
+
     Args:
         domain: Domain name or UUID
         limit: Maximum number of results to return (default 50)
         offset: Number of results to skip (default 0)
+        generate: Generate topics when none exist (default False)
     """
     _require_scope(SCOPE_READ)
     pid = await _resolve(domain)
@@ -422,7 +603,7 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
         )
         resp.raise_for_status()
         data = resp.json()
-        if not data.get("items"):
+        if not data.get("items") and generate:
             gen = await client.post(
                 f"{BASE_URL}/api/domains/{pid}/topics/generate",
                 headers=_headers(),
@@ -521,6 +702,29 @@ async def get_source(slug: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/sources/{slug}",
+            headers=_headers(),
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def list_source_entries(slug: str, domain: str, limit: int = 50, offset: int = 0) -> str:
+    """List the analysis entries linked to a source document, with pagination.
+
+    Args:
+        slug: The source slug
+        domain: Domain name or UUID
+        limit: Maximum number of results to return (default 50)
+        offset: Number of results to skip (default 0)
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
+            f"{BASE_URL}/api/domains/{pid}/sources/{slug}/entries",
+            params={"limit": limit, "offset": offset},
             headers=_headers(),
             timeout=TIMEOUT,
         )
