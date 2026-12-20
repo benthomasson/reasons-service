@@ -1,7 +1,8 @@
 """OAuth 2.1 authorization server provider for the MCP endpoint.
 
-Delegates user identity to Google OAuth. Persists clients and tokens
-to the database so sessions survive server restarts.
+Delegates user identity to Google OAuth. Persists clients, tokens, pending
+authorizations, and authorization codes to the database so sessions survive
+server restarts and can be completed by any worker.
 """
 
 import secrets
@@ -19,10 +20,16 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 
 from reasons_service.db.connection import async_session
-from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
+from reasons_service.db.models import (
+    McpAccessToken,
+    McpAuthCode,
+    McpClient,
+    McpPendingAuth,
+    McpRefreshToken,
+)
 
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
 
@@ -72,9 +79,6 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         self.google_client_secret = google_client_secret
         self.callback_url = callback_url
 
-        self._auth_codes: dict[str, AuthorizationCode] = {}
-        self._pending_auth: dict[str, dict] = {}
-
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         async with async_session() as session:
             row = await session.get(McpClient, client_id)
@@ -111,10 +115,13 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         state = secrets.token_urlsafe(32)
-        self._pending_auth[state] = {
-            "params": params,
-            "client_id": client.client_id,
-        }
+        async with async_session() as session:
+            session.add(McpPendingAuth(
+                state=state,
+                params_json=params.model_dump(mode="json"),
+                client_id=client.client_id,
+            ))
+            await session.commit()
 
         google_params = {
             "client_id": self.google_client_id,
@@ -127,12 +134,42 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         }
         return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(google_params)}"
 
+    async def pop_pending_auth(self, state: str) -> dict | None:
+        """Consume the pending authorization for `state`.
+
+        State lives in the database, so the callback can be handled by any
+        worker, not just the one that started the flow. Returns the pending
+        entry (`{"params": AuthorizationParams, "client_id": str}`) or None.
+        """
+        async with async_session() as session:
+            row = await session.get(McpPendingAuth, state)
+            if row is None:
+                return None
+            await session.delete(row)
+            await session.commit()
+            return {
+                "params": AuthorizationParams.model_validate(row.params_json),
+                "client_id": row.client_id,
+            }
+
+    async def store_authorization_code(self, code: AuthorizationCode) -> None:
+        """Persist an authorization code so any worker can exchange it."""
+        async with async_session() as session:
+            session.add(McpAuthCode(
+                code=code.code,
+                code_data=code.model_dump(mode="json"),
+                client_id=code.client_id,
+                expires_at=code.expires_at,
+            ))
+            await session.commit()
+
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
-        code = self._auth_codes.get(authorization_code)
-        if code and code.client_id == client.client_id and code.expires_at > time.time():
-            return code
+        async with async_session() as session:
+            row = await session.get(McpAuthCode, authorization_code)
+            if row and row.client_id == client.client_id and row.expires_at > time.time():
+                return AuthorizationCode.model_validate(row.code_data)
         return None
 
     @staticmethod
@@ -147,14 +184,16 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        self._auth_codes.pop(authorization_code.code, None)
-
         scopes = self._validate_scopes(authorization_code.scopes)
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
         expires_at = int(time.time()) + 86400
 
         async with async_session() as session:
+            # Consume the authorization code (single use)
+            await session.execute(
+                delete(McpAuthCode).where(McpAuthCode.code == authorization_code.code)
+            )
             session.add(McpAccessToken(
                 token=access,
                 client_id=client.client_id,
