@@ -46,6 +46,141 @@ if settings.google_client_id and settings.google_client_secret:
         ),
     }
 
+
+# --- Google ID token verification (signature-checked) ---
+
+# Google's public JWKS endpoint — the keys used to sign Google-issued ID tokens.
+_GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+# Google ID tokens may use either form as the issuer claim.
+_GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
+_JWKS_CACHE_MAX_AGE = 3600.0  # seconds a fetched key set is considered fresh
+
+
+class _JwksCache:
+    """Tiny cache for Google's public signing keys.
+
+    Keeps the last fetched key set along with the time it was fetched so the
+    Google endpoint is not hit for every login, while still allowing a forced
+    refresh when a token carries an unknown `kid` (Google rotates keys).
+    """
+
+    def __init__(self) -> None:
+        self.key_set = None
+        self.kids: frozenset[str] = frozenset()
+        self.fetched_at = 0.0
+
+    def is_fresh(self, now: float) -> bool:
+        return self.key_set is not None and (now - self.fetched_at) < _JWKS_CACHE_MAX_AGE
+
+
+_jwks_cache = _JwksCache()
+
+
+def _load_authlib_jose():
+    """Import authlib's JOSE verifier, silencing its import-time deprecation notice."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from authlib.jose import JoseError, JsonWebKey, jwt
+
+    return JoseError, JsonWebKey, jwt
+
+
+async def _fetch_google_jwks(force_refresh: bool = False):
+    """Fetch (and cache) Google's public JWKS as an authlib KeySet."""
+    now = time.time()
+    if not force_refresh and _jwks_cache.is_fresh(now):
+        return _jwks_cache.key_set
+
+    _, JsonWebKey, _ = _load_authlib_jose()
+
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(_GOOGLE_JWKS_URL, timeout=10.0)
+        resp.raise_for_status()
+        raw = resp.json()
+
+    _jwks_cache.key_set = JsonWebKey.import_key_set(raw)
+    _jwks_cache.kids = frozenset(
+        k.get("kid") for k in raw.get("keys", []) if k.get("kid")
+    )
+    _jwks_cache.fetched_at = now
+    return _jwks_cache.key_set
+
+
+def _token_kid(token: str) -> str | None:
+    """Read the `kid` from a JWT header without verifying anything.
+
+    Used only to decide whether a JWKS refresh is needed before verification.
+    """
+    try:
+        header_segment = token.split(".")[0]
+        header_segment += "=" * (4 - len(header_segment) % 4)
+        header = json.loads(base64.urlsafe_b64decode(header_segment))
+        kid = header.get("kid")
+        return str(kid) if kid else None
+    except Exception:
+        return None
+
+
+async def verify_google_id_token(id_token: str) -> dict:
+    """Cryptographically verify a Google ID token and return its claims.
+
+    Unlike decoding the payload directly, this checks the RS256 signature
+    against Google's published JWKS and validates the issuer, audience and
+    expiry before the claims are trusted. Raises ValueError when the token
+    cannot be trusted.
+    """
+    if not id_token:
+        raise ValueError("Missing Google ID token")
+
+    JoseError, _, jwt = _load_authlib_jose()
+
+    claims_options = {
+        "iss": {"essential": True, "values": list(_GOOGLE_ISSUERS)},
+        "aud": {"essential": True, "value": settings.google_client_id},
+        "exp": {"essential": True},
+    }
+
+    def _decode(key_set):
+        # jwt.decode verifies the JWS signature (raising BadSignatureError on
+        # any tampering) before the payload is returned.
+        claims = jwt.decode(id_token, key_set, claims_options=claims_options)
+        claims.validate()
+        return dict(claims)
+
+    kid = _token_kid(id_token)
+    known_kid = kid is not None and kid in _jwks_cache.kids
+
+    # Google rotates signing keys; refresh when the token's kid is unknown to us.
+    force_refresh = kid is not None and not known_kid
+    try:
+        return _decode(await _fetch_google_jwks(force_refresh=force_refresh))
+    except JoseError as exc:
+        raise ValueError(f"Google ID token failed verification: {exc}") from exc
+    except ValueError:
+        if known_kid:
+            # The key was present but the signature still failed: no point refetching.
+            raise
+        # Either Google rotated keys or the kid is simply not Google's.
+        # One forced refetch (bounded by the unknown-kid case), then give up.
+        try:
+            return _decode(await _fetch_google_jwks(force_refresh=True))
+        except JoseError as retry_exc:
+            raise ValueError(
+                f"Google ID token failed verification: {retry_exc}"
+            ) from retry_exc
+
+
+def _denied_response(message: str, status_code: int = 403) -> HTMLResponse:
+    return HTMLResponse(
+        "<html><body style='font-family:sans-serif;display:flex;justify-content:center;"
+        "align-items:center;height:100vh;'><div style='text-align:center'>"
+        f"<h1>Access Denied</h1><p>{message}</p>"
+        "</div></body></html>",
+        status_code=status_code,
+    )
+
 mcp = FastMCP(
     "reasons-service",
     stateless_http=True,
@@ -98,18 +233,17 @@ if _provider:
         google_tokens = resp.json()
         id_token = google_tokens.get("id_token", "")
 
-        # Decode Google ID token payload (base64url, no signature verification needed
-        # since we just got it directly from Google's token endpoint over HTTPS)
+        # Verify the Google ID token signature against Google's published
+        # signing keys. Only claims from a signature-verified token are
+        # trusted — the email_verified gate below is meaningless otherwise.
         try:
-            payload = id_token.split(".")[1]
-            payload += "=" * (4 - len(payload) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload))
-        except Exception:
-            return HTMLResponse("Failed to decode Google ID token", status_code=502)
+            claims = await verify_google_id_token(id_token)
+        except ValueError as exc:
+            return HTMLResponse(str(exc), status_code=403)
 
-        email = claims.get("email", "").strip().lower()
+        email = str(claims.get("email", "")).strip().lower()
         if not email or not claims.get("email_verified", False):
-            return HTMLResponse("Email not verified by Google", status_code=403)
+            return _denied_response("Email not verified by Google")
 
         # Verify user exists in database (auto-register as reader if enabled)
         from sqlalchemy import select
