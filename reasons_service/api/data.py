@@ -237,6 +237,7 @@ async def get_summary(domain_id: UUID, summary_id: str, session: AsyncSession = 
 async def list_beliefs(
     domain_id: UUID,
     status: str | None = None,
+    fields: str | None = None,
     limit: int = 50,
     offset: int = 0,
     user: UserInfo = Depends(verify_auth_or_public),
@@ -246,11 +247,72 @@ async def list_beliefs(
         rms_api.list_nodes, domain_id, status=status, visible_to=user.visible_tags,
         limit=limit, offset=offset,
     )
+    nodes = result.get("nodes", [])
+    selected: list[str] = []
+    if fields:
+        selected = [f.strip() for f in fields.split(",") if f.strip()]
+        if selected:
+            nodes = [{k: n.get(k) for k in selected} for n in nodes]
     return {
-        "items": result.get("nodes", []),
+        "items": nodes,
         "total": result.get("count", 0),
         "limit": limit,
         "offset": offset,
+        **({"fields": selected} if selected else {}),
+    }
+
+
+class BatchGetRequest(BaseModel):
+    node_ids: list[str]
+
+
+@router.post("/beliefs/batch")
+async def batch_get_beliefs(
+    domain_id: UUID,
+    data: BatchGetRequest,
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """Fetch full details for many beliefs in one request."""
+    if not data.node_ids:
+        return {"items": [], "not_found": []}
+    if len(data.node_ids) > 200:
+        raise HTTPException(status_code=400, detail="node_ids is limited to 200 ids per request")
+    return await asyncio.to_thread(
+        rms_api.batch_show_nodes, domain_id, data.node_ids, visible_to=user.visible_tags,
+    )
+
+
+@router.get("/stats")
+async def domain_stats(domain_id: UUID, user: UserInfo = Depends(verify_auth_or_public), session: AsyncSession = Depends(get_session)):
+    """Aggregated counts for a domain's knowledge base."""
+    in_count = await asyncio.to_thread(rms_api.count_beliefs, domain_id, "IN", user.visible_tags)
+    out_count = await asyncio.to_thread(rms_api.count_beliefs, domain_id, "OUT", user.visible_tags)
+    total = await asyncio.to_thread(rms_api.count_beliefs, domain_id, None, user.visible_tags)
+    nogoods = await asyncio.to_thread(rms_api.count_nogoods, domain_id)
+
+    async def _count(model):
+        result = await session.execute(
+            select(func.count()).where(model.domain_id == domain_id)
+        )
+        return result.scalar() or 0
+
+    sources = await _count(Source)
+    entries = await _count(Entry)
+    summaries = await _count(Summary)
+    topics = await _count(Topic)
+
+    return {
+        "domain_id": str(domain_id),
+        "beliefs": {
+            "total": total,
+            "in": in_count,
+            "out": out_count,
+        },
+        "sources": sources,
+        "entries": entries,
+        "summaries": summaries,
+        "topics": topics,
+        "nogoods": nogoods,
     }
 
 
@@ -716,6 +778,26 @@ async def withdraw_proposal(
 async def get_belief(domain_id: UUID, node_id: str, user: UserInfo = Depends(verify_auth_or_public)):
     try:
         result = await asyncio.to_thread(rms_api.show_node, domain_id, node_id, visible_to=user.visible_tags)
+    except KeyError:
+        return {"error": "Belief not found", "id": node_id}
+    except PermissionError:
+        return {"error": "Access denied", "id": node_id}
+    return result
+
+
+@router.get("/beliefs/{node_id}/neighborhood")
+async def belief_neighborhood(
+    domain_id: UUID,
+    node_id: str,
+    radius: int = 1,
+    user: UserInfo = Depends(verify_auth_or_public),
+):
+    """Get a belief and its linked beliefs within *radius* hops."""
+    radius = max(0, min(radius, 3))
+    try:
+        result = await asyncio.to_thread(
+            rms_api.neighborhood, domain_id, node_id, radius, visible_to=user.visible_tags,
+        )
     except KeyError:
         return {"error": "Belief not found", "id": node_id}
     except PermissionError:

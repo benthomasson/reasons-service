@@ -325,6 +325,82 @@ async def get_belief(node_id: str, domain: str) -> str:
 
 
 @mcp.tool()
+async def get_beliefs(node_ids: list[str], domain: str) -> str:
+    """Batch get full details for multiple beliefs in a single call.
+
+    Returns each belief's text, truth value, source, justifications, and
+    dependents. Unknown or inaccessible IDs are listed in "not_found" instead
+    of failing the whole request. Cheaper than calling get_belief repeatedly.
+
+    Args:
+        node_ids: List of belief IDs to fetch (max 200)
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            f"{BASE_URL}/api/domains/{pid}/beliefs/batch",
+            json={"node_ids": node_ids[:200]},
+            headers=_headers(),
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_neighborhood(node_id: str, domain: str, radius: int = 1) -> str:
+    """Get a belief and the beliefs linked to it within a few hops.
+
+    Returns the center belief's full detail plus every belief reachable
+    within *radius* hops via justifications (upstream) and dependents
+    (downstream), each tagged with its distance from the center. Use this to
+    gather local context around a belief instead of assembling it from many
+    get_belief calls.
+
+    Args:
+        node_id: The belief ID to center on
+        domain: Domain name or UUID
+        radius: Maximum hops to walk (1-3, default 1)
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
+            f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/neighborhood",
+            params={"radius": max(0, min(radius, 3))},
+            headers=_headers(),
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
+async def get_domain_stats(domain: str) -> str:
+    """Get aggregate counts for a domain's knowledge base.
+
+    Returns belief counts by truth value (total, IN, OUT) plus source, entry,
+    summary, topic, and nogood counts. Use this to size up a knowledge base
+    before listing or searching it.
+
+    Args:
+        domain: Domain name or UUID
+    """
+    _require_scope(SCOPE_READ)
+    pid = await _resolve(domain)
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
+            f"{BASE_URL}/api/domains/{pid}/stats",
+            headers=_headers(),
+            timeout=TIMEOUT,
+        )
+        resp.raise_for_status()
+        return json.dumps(resp.json(), indent=2)
+
+
+@mcp.tool()
 async def find_issues(domain: str) -> str:
     """Find gated beliefs — beliefs that are OUT because an IN blocker appears in their unless-list.
 
@@ -349,11 +425,19 @@ async def find_issues(domain: str) -> str:
 
 
 @mcp.tool()
-async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offset: int = 0) -> str:
-    """List beliefs in the knowledge base with pagination.
+async def list_beliefs(
+    status: str = "",
+    fields: str = "",
+    domain: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> str:
+    """List beliefs in the knowledge base with pagination and field selection.
 
     Args:
         status: Filter by truth value -- "IN", "OUT", or empty for all
+        fields: Comma-separated subset of fields to return per belief
+            (e.g. "id,text,truth_value"). Empty returns all fields.
         domain: Domain name or UUID
         limit: Maximum number of results to return (default 50)
         offset: Number of results to skip (default 0)
@@ -363,6 +447,8 @@ async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offs
     params: dict = {"limit": limit, "offset": offset}
     if status:
         params["status"] = status
+    if fields:
+        params["fields"] = fields
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs",
