@@ -27,11 +27,16 @@ from reasons_service.db.models import Assessment, Entry, Domain, Proposal, Sourc
 from reasons_service.rbac import Role, UserInfo
 from reasons_service.audit import audit_log, drain as drain_audit, fire_audit
 from reasons_service.mcp import mcp as mcp_server
+from reasons_service.mcp import BrowserSessionMiddleware
 from reasons_service.rms import api as rms_api
 
 
 
 _mcp_http_app = mcp_server.streamable_http_app()
+
+# Bind browser sessions to MCP OAuth state (issue: authorize lacked a
+# browser session/cookie identifier in _pending_auth).
+_mcp_http_app.add_middleware(BrowserSessionMiddleware)
 
 
 @asynccontextmanager

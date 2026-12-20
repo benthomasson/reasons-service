@@ -1,6 +1,7 @@
 """MCP server mounted at /mcp — exposes reasons-service tools over streamable HTTP."""
 
 import base64
+import contextvars
 import json
 import secrets
 import time
@@ -9,10 +10,13 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import INVALID_PARAMS
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from reasons_service.config import settings
+from reasons_service.mcp_auth import BROWSER_SESSION_COOKIE, BROWSER_SESSION_TTL
 
 SCOPE_READ = "reasons:read"
 SCOPE_PROPOSE = "reasons:propose"
@@ -55,6 +59,88 @@ mcp = FastMCP(
     **_auth_kwargs,
 )
 
+# --- Browser session binding ---
+#
+# The MCP OAuth flow redirects the browser from /authorize to Google and back
+# to /oauth/callback. To bind those two legs together, a browser session cookie
+# is issued (and refreshed) on /authorize; the pending state entry records a
+# keyed hash of it and the callback verifies the match. Without this, anyone
+# who learned the state value could complete the flow from a different browser.
+
+_browser_session_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mcp_browser_session_id", default=None
+)
+
+
+class BrowserSessionMiddleware:
+    """Issues and refreshes the browser session cookie on the authorize route.
+
+    The MCP SDK's authorization handler calls
+    ``provider.authorize(client, params)`` without giving access to the
+    request, so the cookie is handled here: the id is read off the request
+    (or minted when absent), stashed in a contextvar for ``authorize``, and
+    written onto the outgoing response.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not _provider:
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path != "/authorize":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        browser_session_id = _provider.get_browser_session_id(request)
+        if not browser_session_id:
+            browser_session_id = _provider.ensure_browser_session_id(request)
+
+        started = False
+
+        async def send_with_cookie(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start" and not started:
+                started = True
+                headers = MutableHeaders(scope=message)
+                _set_cookie_header(
+                    headers,
+                    BROWSER_SESSION_COOKIE,
+                    browser_session_id,
+                )
+            await send(message)
+
+        token = _browser_session_ctx.set(browser_session_id)
+        try:
+            await self.app(scope, receive, send_with_cookie)
+        finally:
+            _browser_session_ctx.reset(token)
+
+
+def _set_cookie_header(headers: MutableHeaders, name: str, value: str) -> None:
+    """Append a session cookie header, replacing any existing one for `name`."""
+    cookie = (
+        f"{name}={value}; Max-Age={BROWSER_SESSION_TTL}; Path=/; "
+        f"HttpOnly; SameSite=Lax"
+    )
+    existing = headers.get("set-cookie")
+    if existing:
+        kept = [
+            part
+            for part in existing.split(", ")
+            if not part.startswith(f"{name}=")
+        ]
+        if kept:
+            headers["set-cookie"] = ", ".join(kept + [cookie])
+        else:
+            headers["set-cookie"] = cookie
+    else:
+        headers["set-cookie"] = cookie
+
 
 # --- Google OAuth callback (only when auth is enabled) ---
 
@@ -74,6 +160,16 @@ if _provider:
         pending = _provider._pending_auth.pop(state, None)
         if not pending:
             return HTMLResponse("Invalid or expired state", status_code=400)
+
+        # The state must be redeemed by the same browser session that started
+        # the flow; otherwise the pending entry is put back so the legitimate
+        # browser can still complete it.
+        browser_session_id = _provider.get_browser_session_id(request)
+        if not _provider.verify_browser_session(state, browser_session_id, pending):
+            _provider._pending_auth[state] = pending
+            return HTMLResponse(
+                "Invalid browser session for this authorization request", status_code=403
+            )
 
         mcp_params = pending["params"]
         mcp_client_id = pending["client_id"]

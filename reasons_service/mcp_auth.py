@@ -6,6 +6,8 @@ to the database so sessions survive server restarts.
 
 import secrets
 import time
+import hmac
+import hashlib
 from urllib.parse import urlencode
 
 from mcp.server.auth.provider import (
@@ -21,10 +23,15 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 from sqlalchemy import delete, select
 
+from reasons_service.config import settings
 from reasons_service.db.connection import async_session
 from reasons_service.db.models import McpAccessToken, McpClient, McpRefreshToken
 
 VALID_SCOPES = frozenset({"reasons:read", "reasons:propose", "reasons:review"})
+
+# Name of the browser session cookie used to bind OAuth state to a browser.
+BROWSER_SESSION_COOKIE = "mcp_browser_session"
+BROWSER_SESSION_TTL = 3600
 
 
 class _OpenClient(OAuthClientInformationFull):
@@ -75,6 +82,73 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         self._auth_codes: dict[str, AuthorizationCode] = {}
         self._pending_auth: dict[str, dict] = {}
 
+    # --- Browser session binding ---
+    #
+    # The MCP authorization request is finished by a browser following a
+    # redirect from Google back to /mcp/oauth/callback. To make sure the
+    # callback belongs to the same browser that started the flow (and not to
+    # an attacker who somehow learned the state value), every authorize
+    # request is bound to an opaque browser session id stored in a cookie.
+    # The id never leaves the browser, only a keyed hash of it is kept
+    # server-side, so a leaked state value is not enough to redeem a code.
+
+    @property
+    def _session_binding_secret(self) -> bytes:
+        """Key used to hash browser session ids.
+
+        Derived from the same SECRET_KEY that protects the app's cookie
+        sessions; HMAC of the raw value keeps it out of the key material
+        itself.
+        """
+        return hmac.new(
+            b"mcp-browser-session-binding:", settings.secret_key.encode(), hashlib.sha256
+        ).digest()
+
+    def _hash_browser_session_id(self, session_id: str) -> str:
+        """One-way keyed hash of a browser session id."""
+        return hmac.new(
+            self._session_binding_secret, session_id.encode(), hashlib.sha256
+        ).hexdigest()
+
+    def browser_session_cookie_value(self, browser_session_id: str) -> str:
+        """Value stored server-side for a browser session id."""
+        return self._hash_browser_session_id(browser_session_id)
+
+    def get_browser_session_id(self, request) -> str | None:
+        """Read the browser session id from the request cookie."""
+        raw = request.cookies.get(BROWSER_SESSION_COOKIE, "")
+        return raw or None
+
+    def ensure_browser_session_id(self, request) -> str:
+        """Return the browser session id for this request, minting one if absent."""
+        existing = self.get_browser_session_id(request)
+        if existing:
+            return existing
+        return secrets.token_urlsafe(32)
+
+    def verify_browser_session(
+        self, state: str, browser_session_id: str | None, pending: dict | None = None
+    ) -> bool:
+        """Check that a callback's browser session matches the authorize request.
+
+        `pending` is the entry removed from `_pending_auth` for `state`; when
+        omitted the entry is looked up (and removed if expired). Returns False
+        when the entry does not exist, has expired, was not bound to a browser
+        session, or was bound to a different browser session.
+        """
+        if pending is None:
+            pending = self._pending_auth.get(state)
+            if pending is None:
+                return False
+        if pending.get("browser_session_expires_at", 0) < time.time():
+            self._pending_auth.pop(state, None)
+            return False
+        bound = pending.get("browser_session_id")
+        if not bound:
+            # Flow was started without a browser session cookie.
+            return False
+        return hmac.compare_digest(bound, self.browser_session_cookie_value(browser_session_id or ""))
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         async with async_session() as session:
             row = await session.get(McpClient, client_id)
@@ -109,11 +183,36 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 ))
             await session.commit()
 
-    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+    async def authorize(
+        self,
+        client: OAuthClientInformationFull,
+        params: AuthorizationParams,
+        browser_session_id: str | None = None,
+    ) -> str:
+        """Start the delegated Google flow, binding state to a browser session.
+
+        `browser_session_id` is the opaque value of the browser session cookie
+        seen on the authorize request (if any). Only a keyed hash of it is
+        stored in `_pending_auth`; the raw value stays in the browser.
+        """
+        if browser_session_id is None:
+            # The MCP SDK calls authorize() without the request, so the
+            # browser session cookie is supplied by the ASGI middleware that
+            # wraps the /authorize route (see reasons_service.mcp).
+            from reasons_service.mcp import _browser_session_ctx
+
+            browser_session_id = _browser_session_ctx.get()
+
         state = secrets.token_urlsafe(32)
         self._pending_auth[state] = {
             "params": params,
             "client_id": client.client_id,
+            "browser_session_id": (
+                self.browser_session_cookie_value(browser_session_id)
+                if browser_session_id
+                else None
+            ),
+            "browser_session_expires_at": int(time.time()) + BROWSER_SESSION_TTL,
         }
 
         google_params = {
