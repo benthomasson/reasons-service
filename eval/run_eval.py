@@ -54,6 +54,11 @@ def main():
         default=None,
         help="Output JSON path (default: eval/results/YYYY-MM-DD_run.json)",
     )
+    parser.add_argument(
+        "--upload-url",
+        default=None,
+        help="Persist results to a running service via POST /api/domains/<domain-id>/assessments",
+    )
 
     args = parser.parse_args()
 
@@ -94,6 +99,13 @@ def main():
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(results, indent=2))
     print(f"\nResults saved to {output_path}", file=sys.stderr)
+
+    # Persist results to a remote service so they survive the local filesystem
+    if args.upload_url:
+        from eval.upload import upload_results
+
+        location = asyncio.run(upload_results(args.upload_url, results))
+        print(f"Results persisted to service: {location}", file=sys.stderr)
 
     # Print summary table
     print("\n" + "=" * 70)

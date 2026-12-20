@@ -103,8 +103,48 @@ COMPLETENESS: <score>/{max_score} — <justification>
 CITATION_QUALITY: <score>/3 — <justification>"""
 
 
+async def _judge_with_cli(prompt: str) -> str:
+    """Ask the Claude Code CLI (``claude -p``) to judge. Raises when unavailable."""
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    proc = await asyncio.create_subprocess_exec(
+        "claude", "-p", prompt,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+    return stdout.decode()
+
+
+async def _judge_with_service_llm(prompt: str, model: str | None = None) -> str:
+    """Ask the service's own LLM (Vertex AI / Ollama) to judge.
+
+    Fallback used when the Claude Code CLI is not installed — e.g. inside the
+    production container, where only the service's configured providers exist.
+    """
+    from reasons_service.llm.provider import get_chat_model
+
+    response = await get_chat_model(model).ainvoke(prompt)
+    return response.text()
+
+
+async def _judge(prompt: str, model: str | None = None) -> str:
+    """Run the LLM judge: Claude Code CLI first, then the service LLM."""
+    try:
+        return await _judge_with_cli(prompt)
+    except (FileNotFoundError, asyncio.TimeoutError):
+        # `claude` binary not installed or timed out — use the service LLM.
+        return await _judge_with_service_llm(prompt, model)
+
+
 async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
-    """Use claude -p as LLM judge for open-ended questions."""
+    """Score an open-ended answer with an LLM judge.
+
+    Prefers the Claude Code CLI (``claude -p``); falls back to the service's
+    own LLM provider (``reasons_service.llm.provider``) when the CLI is not
+    available, so evaluation works in-container without a local Claude Code
+    installation.
+    """
     rubric = question["rubric"]
     max_score = rubric.get("max_score", 10)
 
@@ -117,15 +157,7 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
         response=response,
     )
 
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
-    proc = await asyncio.create_subprocess_exec(
-        "claude", "-p", prompt,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-    judge_text = stdout.decode()
+    judge_text = await _judge(prompt)
 
     # Parse scores
     justifications = {}

@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS nogoods (
 CREATE TABLE IF NOT EXISTS assessments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-    assessment_type TEXT NOT NULL CHECK (assessment_type IN ('exam', 'coverage')),
+    assessment_type TEXT NOT NULL CHECK (assessment_type IN ('exam', 'coverage', 'eval')),
     input_data JSONB,
     results JSONB NOT NULL,
     score JSONB,
