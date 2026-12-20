@@ -277,7 +277,7 @@ CREATE TABLE IF NOT EXISTS mcp_clients (
 );
 
 CREATE TABLE IF NOT EXISTS mcp_access_tokens (
-    token TEXT PRIMARY KEY,
+    token_hash TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
     scopes JSONB DEFAULT '[]',
     expires_at INT,
@@ -290,7 +290,7 @@ CREATE INDEX IF NOT EXISTS ix_mcp_access_tokens_client_subject
     ON mcp_access_tokens(client_id, subject);
 
 CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
-    token TEXT PRIMARY KEY,
+    token_hash TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
     scopes JSONB DEFAULT '[]',
     expires_at INT,

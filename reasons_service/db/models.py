@@ -313,7 +313,8 @@ class McpAccessToken(Base):
     __tablename__ = "mcp_access_tokens"
     __table_args__ = (Index("ix_mcp_access_tokens_client_subject", "client_id", "subject"),)
 
-    token = Column(String, primary_key=True)
+    # SHA-256 hex digest of the bearer token — raw tokens are never persisted.
+    token_hash = Column(String, primary_key=True)
     client_id = Column(String, nullable=False)
     scopes = Column(JSON, default=list)
     expires_at = Column(Integer)
@@ -325,7 +326,8 @@ class McpAccessToken(Base):
 class McpRefreshToken(Base):
     __tablename__ = "mcp_refresh_tokens"
 
-    token = Column(String, primary_key=True)
+    # SHA-256 hex digest of the refresh token — raw tokens are never persisted.
+    token_hash = Column(String, primary_key=True)
     client_id = Column(String, nullable=False)
     scopes = Column(JSON, default=list)
     expires_at = Column(Integer)
