@@ -113,6 +113,19 @@ def get_driver(system_name: str, domain_id: str, base_url: str, aap_dir: str):
         raise ValueError(f"Unknown system: {system_name}")
 
 
+def _driver_available(system_name: str, driver) -> bool:
+    """Report whether a driver's external tooling is installed.
+
+    ``claude-code`` needs the Claude Code CLI binary; the expert-service
+    drivers only need HTTP access to a running service.
+    """
+    if system_name != "claude-code":
+        return True
+    import shutil
+
+    return shutil.which("claude") is not None
+
+
 async def run_evaluation(
     systems: list[str],
     questions: list[dict],
@@ -135,6 +148,13 @@ async def run_evaluation(
             config["cwd"] = driver.cwd
         else:
             config["model"] = driver.model
+
+        if not _driver_available(system_name, driver):
+            print(
+                f"  SKIP — external tooling for '{system_name}' not installed",
+                file=sys.stderr,
+            )
+            continue
 
         sr = SystemResults(system_name=system_name, config=config)
         total = len(questions)

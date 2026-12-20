@@ -140,8 +140,17 @@ if not settings.hub_mode:
 
 @app.get("/api/version", dependencies=[Depends(verify_auth)])
 async def version():
+    import os
     from reasons_service import __version__, _resolve_git_hash
-    return {"version": __version__, "git_hash": _resolve_git_hash()}
+    return {
+        "version": __version__,
+        "git_hash": _resolve_git_hash(),
+        "build_metadata": {
+            "git_sha": _resolve_git_hash(),
+            "image_revision": os.environ.get("GIT_SHA", ""),
+            "build_source": "image" if os.environ.get("GIT_SHA") else "source",
+        },
+    }
 
 
 @app.get("/healthz")

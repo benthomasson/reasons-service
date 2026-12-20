@@ -1641,3 +1641,104 @@ async def get_belief_tags(domain_id: UUID, node_id: str, user: UserInfo = Depend
     except PermissionError:
         return {"error": "Access denied", "id": node_id}
     return result
+
+
+# --- Assessments (quality measurement persistence) ---
+
+
+class AssessmentCreate(BaseModel):
+    assessment_type: str
+    input_data: dict | None = None
+    results: dict
+    score: dict | None = None
+
+
+ALLOWED_ASSESSMENT_TYPES = ("exam", "coverage", "eval")
+
+
+@router.post(
+    "/assessments",
+    dependencies=[Depends(require_action(Action.MANAGE_SOURCES))],
+)
+async def create_assessment(
+    domain_id: UUID,
+    data: AssessmentCreate,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    """Persist a quality-measurement result (e.g. an eval run) for this domain.
+
+    The eval harness (``eval/run_eval.py --upload-url ...``) posts its results
+    here so they are stored with the domain instead of only on local disk.
+    """
+    if data.assessment_type not in ALLOWED_ASSESSMENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid assessment_type: {data.assessment_type}. "
+                   f"Must be one of {ALLOWED_ASSESSMENT_TYPES}",
+        )
+
+    result = await session.execute(select(Domain).where(Domain.id == domain_id))
+    if not result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Domain not found")
+
+    from reasons_service.db.models import Assessment
+
+    assessment = Assessment(
+        domain_id=domain_id,
+        assessment_type=data.assessment_type,
+        input_data=data.input_data,
+        results=data.results,
+        score=data.score,
+    )
+    session.add(assessment)
+    await session.commit()
+    fire_audit(audit_log(
+        actor=request.state.user.identity,
+        action="assessment.create",
+        resource_type="assessment",
+        resource_id=str(assessment.id),
+        domain_id=domain_id,
+        after_state={"assessment_type": data.assessment_type},
+    ))
+    return {
+        "id": str(assessment.id),
+        "domain_id": str(domain_id),
+        "assessment_type": assessment.assessment_type,
+        "created_at": assessment.created_at.isoformat() if assessment.created_at else None,
+    }
+
+
+@router.get("/assessments")
+async def list_assessments(
+    domain_id: UUID,
+    assessment_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    session: AsyncSession = Depends(get_session),
+):
+    """List stored quality measurements for this domain."""
+    from reasons_service.db.models import Assessment
+
+    limit, offset = _clamp_pagination(limit, offset)
+    base = select(Assessment).where(Assessment.domain_id == domain_id)
+    if assessment_type:
+        base = base.where(Assessment.assessment_type == assessment_type)
+
+    total = await session.scalar(
+        select(func.count()).select_from(base.subquery())
+    ) or 0
+    result = await session.execute(
+        base.order_by(Assessment.created_at.desc()).limit(limit).offset(offset)
+    )
+    items = [
+        {
+            "id": str(a.id),
+            "assessment_type": a.assessment_type,
+            "input_data": a.input_data,
+            "score": a.score,
+            "created_at": a.created_at.isoformat() if a.created_at else None,
+        }
+        for a in result.scalars().all()
+    ]
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
