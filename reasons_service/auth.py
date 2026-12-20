@@ -184,7 +184,8 @@ async def _verify_mcp_access_token(token: str) -> str | None:
     access = await _provider.load_access_token(token)
     if not access:
         return None
-    if access.expires_at and access.expires_at <= time.time():
+    # Fail closed: tokens without an expiry are rejected, as are expired ones.
+    if not access.expires_at or access.expires_at <= time.time():
         return None
     return access.subject
 
