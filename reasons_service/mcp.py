@@ -160,15 +160,51 @@ if _provider:
 # --- Helpers ---
 
 
-def _headers() -> dict[str, str]:
+async def _tenant_for_subject(subject: str) -> str:
+    """Resolve the acting user's tenant ID from their email.
+
+    Returns an empty string when the subject is not a known user (no
+    auto-registration — REST remains the authority on identity).
+    """
+    from sqlalchemy import select
+
+    from reasons_service.db.connection import async_session
+    from reasons_service.db.models import User
+
+    try:
+        async with async_session() as session:
+            result = await session.execute(
+                select(User.tenant_id).where(User.email == subject)
+            )
+            tenant_id = result.scalar_one_or_none()
+            return tenant_id or ""
+    except Exception:
+        return ""
+
+
+async def _headers() -> dict[str, str]:
+    """Headers forwarded to the REST API on internal MCP calls.
+
+    The Authorization header carries the delegated user identity (MCP
+    access token first, static API key as fallback). When the acting
+    user is tenant-bound, X-Tenant-ID forwards their tenant identifier
+    so the REST layer can enforce tenant scope on the request.
+    """
     from mcp.server.auth.middleware.auth_context import get_access_token
+
+    headers: dict[str, str] = {}
 
     access_token = get_access_token()
     if access_token:
-        return {"Authorization": f"Bearer {access_token.token}"}
-    if settings.api_key:
-        return {"Authorization": f"Bearer {settings.api_key}"}
-    return {}
+        headers["Authorization"] = f"Bearer {access_token.token}"
+        subject = (access_token.subject or "").strip().lower()
+        if subject:
+            tenant_id = await _tenant_for_subject(subject)
+            if tenant_id:
+                headers["X-Tenant-ID"] = tenant_id
+    if "Authorization" not in headers and settings.api_key:
+        headers["Authorization"] = f"Bearer {settings.api_key}"
+    return headers
 
 
 def _require_scope(*scopes: str) -> None:
@@ -191,7 +227,7 @@ async def _resolve(domain: str) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains/resolve",
             params={"name": domain},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -219,7 +255,7 @@ async def deep_search(query: str, domain: str) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/deep-search",
             params={"q": query},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -244,7 +280,7 @@ async def search(query: str, domain: str) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/search",
             params={"q": query},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -267,13 +303,13 @@ async def explain_belief(node_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         belief = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         belief.raise_for_status()
         explanation = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/explain",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         explanation.raise_for_status()
@@ -297,7 +333,7 @@ async def what_if(node_id: str, action: str = "retract", domain: str = "") -> st
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}/what-if",
             params={"action": action},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -317,7 +353,7 @@ async def get_belief(node_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/{node_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -340,7 +376,7 @@ async def find_issues(domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/issues",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -367,7 +403,7 @@ async def list_beliefs(status: str = "", domain: str = "", limit: int = 50, offs
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs",
             params=params,
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -390,7 +426,7 @@ async def list_domains(limit: int = 50, offset: int = 0) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains",
             params={"limit": limit, "offset": offset},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -417,7 +453,7 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/topics",
             params=params,
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -425,14 +461,14 @@ async def list_topics(domain: str, limit: int = 50, offset: int = 0) -> str:
         if not data.get("items"):
             gen = await client.post(
                 f"{BASE_URL}/api/domains/{pid}/topics/generate",
-                headers=_headers(),
+                headers=await _headers(),
                 timeout=TIMEOUT,
             )
             gen.raise_for_status()
             resp = await client.get(
                 f"{BASE_URL}/api/domains/{pid}/topics",
                 params=params,
-                headers=_headers(),
+                headers=await _headers(),
                 timeout=TIMEOUT,
             )
             resp.raise_for_status()
@@ -459,7 +495,7 @@ async def list_entries(topic: str = "", domain: str = "", limit: int = 50, offse
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/entries",
             params=params,
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -479,7 +515,7 @@ async def get_entry(entry_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/entries/{entry_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -501,7 +537,7 @@ async def list_sources(domain: str, limit: int = 50, offset: int = 0) -> str:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/sources",
             params={"limit": limit, "offset": offset},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -521,7 +557,7 @@ async def get_source(slug: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/sources/{slug}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -547,7 +583,7 @@ async def list_summaries(topic: str = "", domain: str = "", limit: int = 50, off
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/summaries",
             params=params,
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -578,7 +614,7 @@ async def propose_belief(text: str, domain: str, rationale: str = "") -> str:
                 "proposed_text": text,
                 "rationale": rationale or None,
             },
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -606,7 +642,7 @@ async def propose_retraction(node_id: str, domain: str, rationale: str = "") -> 
                 "target_node_id": node_id,
                 "rationale": rationale or None,
             },
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -632,7 +668,7 @@ async def list_proposals(domain: str, status: str = "pending", limit: int = 50, 
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/proposed",
             params=params,
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -652,7 +688,7 @@ async def get_proposal(proposal_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         if resp.status_code == 404:
@@ -679,7 +715,7 @@ async def accept_proposal(proposal_id: str, domain: str) -> str:
         resp = await client.put(
             f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
             json={"status": "approved"},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -701,7 +737,7 @@ async def reject_proposal(proposal_id: str, domain: str, reason: str = "") -> st
         resp = await client.put(
             f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
             json={"status": "rejected", "review_notes": reason or None},
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -721,7 +757,7 @@ async def withdraw_proposal(proposal_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.delete(
             f"{BASE_URL}/api/domains/{pid}/beliefs/proposed/{proposal_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()
@@ -741,7 +777,7 @@ async def get_summary(summary_id: str, domain: str) -> str:
     async with httpx.AsyncClient() as client:
         resp = await client.get(
             f"{BASE_URL}/api/domains/{pid}/summaries/{summary_id}",
-            headers=_headers(),
+            headers=await _headers(),
             timeout=TIMEOUT,
         )
         resp.raise_for_status()

@@ -1,6 +1,6 @@
 """Tests for authentication and RBAC."""
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -340,6 +340,155 @@ class TestUserInfo:
         assert Role.ADMIN == "admin"
         assert Role.EDITOR == "editor"
         assert Role.READER == "reader"
+
+
+# --- Tenant header validation ---
+
+
+class TestTenantHeaderValidation:
+    """An X-Tenant-ID request header must match the authenticated user's tenants."""
+
+    @staticmethod
+    def _make_mcp_user_app(db_user, member_tenant_ids=()):
+        """App whose bearer auth resolves a database user via MCP token verification.
+
+        The mock session answers execute() calls in the order verify_auth makes
+        them: (1) the ApiKey lookup, (2) the User lookup, (3) tenant-membership
+        checks performed by _validate_tenant_header.
+        """
+        from reasons_service.db.connection import get_session
+
+        def _result(value):
+            result = MagicMock()
+            result.scalar_one_or_none.return_value = value
+            result.first.return_value = value
+            return result
+
+        apikey_result = _result(None)
+        user_result = _result(db_user)
+        member_rows = [MagicMock(tenant_id=t) for t in member_tenant_ids]
+        member_result = MagicMock()
+        member_result.first.side_effect = list(member_rows) + [None]
+
+        mock_session = AsyncMock()
+        mock_session.execute.side_effect = [apikey_result, user_result, member_result]
+
+        app = FastAPI()
+        app.add_middleware(SessionMiddleware, secret_key="test-secret")
+        app.dependency_overrides[get_session] = lambda: mock_session
+
+        @app.get("/protected")
+        async def protected(user: UserInfo = Depends(verify_auth)):
+            return {"identity": user.identity, "tenant_id": user.tenant_id}
+
+        return app
+
+    @staticmethod
+    def _db_user(tenant_id="personal-alice_at_example-com"):
+        from reasons_service.auth import _user_info
+        from reasons_service.db.models import User
+
+        db_user = User(
+            email="alice@example.com",
+            role=Role.READER,
+            display_name="Alice",
+            tenant_id=tenant_id,
+        )
+        return db_user
+
+    def test_matching_tenant_header_accepted(self):
+        db_user = self._db_user()
+        app = self._make_mcp_user_app(db_user)
+        client = TestClient(app)
+
+        with patch("reasons_service.auth._verify_mcp_access_token", new=AsyncMock(return_value="alice@example.com")):
+            with patch("reasons_service.auth.settings") as mock_settings:
+                mock_settings.api_key = ""
+                mock_settings.google_client_id = "set"
+                mock_settings.public_registration = False
+                resp = client.get(
+                    "/protected",
+                    headers={
+                        "Authorization": "Bearer mcp-token",
+                        "X-Tenant-ID": "personal-alice_at_example-com",
+                    },
+                )
+        assert resp.status_code == 200
+        assert resp.json()["tenant_id"] == "personal-alice_at_example-com"
+
+    def test_member_tenant_header_accepted(self):
+        db_user = self._db_user()
+        app = self._make_mcp_user_app(db_user, member_tenant_ids=["org-tenant-1"])
+        client = TestClient(app)
+
+        with patch("reasons_service.auth._verify_mcp_access_token", new=AsyncMock(return_value="alice@example.com")):
+            with patch("reasons_service.auth.settings") as mock_settings:
+                mock_settings.api_key = ""
+                mock_settings.google_client_id = "set"
+                mock_settings.public_registration = False
+                resp = client.get(
+                    "/protected",
+                    headers={
+                        "Authorization": "Bearer mcp-token",
+                        "X-Tenant-ID": "org-tenant-1",
+                    },
+                )
+        assert resp.status_code == 200
+
+    def test_foreign_tenant_header_rejected(self):
+        db_user = self._db_user()
+        app = self._make_mcp_user_app(db_user, member_tenant_ids=[])
+        client = TestClient(app)
+
+        with patch("reasons_service.auth._verify_mcp_access_token", new=AsyncMock(return_value="alice@example.com")):
+            with patch("reasons_service.auth.settings") as mock_settings:
+                mock_settings.api_key = ""
+                mock_settings.google_client_id = "set"
+                mock_settings.public_registration = False
+                resp = client.get(
+                    "/protected",
+                    headers={
+                        "Authorization": "Bearer mcp-token",
+                        "X-Tenant-ID": "someone-elses-tenant",
+                    },
+                )
+        assert resp.status_code == 403
+        assert "tenant" in resp.json()["detail"].lower()
+
+    def test_absent_tenant_header_still_allowed(self):
+        """Requests without X-Tenant-ID keep working (header is optional)."""
+        db_user = self._db_user()
+        app = self._make_mcp_user_app(db_user)
+        client = TestClient(app)
+
+        with patch("reasons_service.auth._verify_mcp_access_token", new=AsyncMock(return_value="alice@example.com")):
+            with patch("reasons_service.auth.settings") as mock_settings:
+                mock_settings.api_key = ""
+                mock_settings.google_client_id = "set"
+                mock_settings.public_registration = False
+                resp = client.get(
+                    "/protected",
+                    headers={"Authorization": "Bearer mcp-token"},
+                )
+        assert resp.status_code == 200
+        assert resp.json()["identity"] == "alice@example.com"
+
+    def test_tenant_header_ignored_for_api_key_identity(self):
+        """Static API key identity is service-level; no tenant binding to validate."""
+        app = _make_app()
+        client = TestClient(app)
+        with patch("reasons_service.auth.settings") as mock_settings:
+            mock_settings.api_key = "test-api-key-12345"
+            mock_settings.google_client_id = "set"
+            resp = client.get(
+                "/protected",
+                headers={
+                    "Authorization": "Bearer test-api-key-12345",
+                    "X-Tenant-ID": "any-tenant",
+                },
+            )
+        assert resp.status_code == 200
+        assert resp.json()["identity"] == "api"
 
 
 # --- Public domain access ---
