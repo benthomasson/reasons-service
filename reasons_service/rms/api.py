@@ -290,6 +290,97 @@ def list_nodes(
                               limit=limit, offset=offset)
 
 
+def batch_show_nodes(
+    domain_id: UUID,
+    node_ids: list[str],
+    visible_to: list[str] | None = None,
+) -> dict:
+    """Fetch full details for many nodes in one call.
+
+    Returns {"items": [...], "not_found": [...]}. Nodes the caller cannot see
+    (filtered by access tags) are reported as not found rather than raising,
+    so a batch read never fails as a whole.
+    """
+    items = []
+    not_found = []
+    seen: set[str] = set()
+    for node_id in node_ids:
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        try:
+            items.append(show_node(domain_id, node_id, visible_to=visible_to))
+        except KeyError:
+            not_found.append(node_id)
+        except PermissionError:
+            not_found.append(node_id)
+    return {"items": items, "not_found": not_found}
+
+
+def neighborhood(
+    domain_id: UUID,
+    node_id: str,
+    radius: int = 1,
+    visible_to: list[str] | None = None,
+) -> dict:
+    """Get a belief and the beliefs linked to it within *radius* hops.
+
+    Walks the justification graph outward from the target node: each hop
+    follows justification antecedents/outlist entries (upstream) and
+    dependents (downstream). Returns the center node's full detail plus
+    summaries of every neighbor reachable within the radius, tagged with
+    their distance from the center.
+    """
+    radius = max(0, radius)
+    center = show_node(domain_id, node_id, visible_to=visible_to)
+
+    # status gives id/text/truth_value for every visible node, used to
+    # enrich neighbor IDs without a per-node lookup
+    status = get_status(domain_id, visible_to=visible_to)
+    summary_by_id = {n["id"]: n for n in status.get("nodes", [])}
+
+    neighbors: dict[str, int] = {node_id: 0}
+    frontier = [node_id]
+    for depth in range(1, radius + 1):
+        next_frontier: list[str] = []
+        for current in frontier:
+            try:
+                detail = show_node(domain_id, current, visible_to=visible_to)
+            except (KeyError, PermissionError):
+                continue
+            linked: list[str] = []
+            for j in detail.get("justifications", []):
+                linked.extend(j.get("antecedents", []))
+                linked.extend(j.get("outlist", []))
+            linked.extend(detail.get("dependents", []))
+            for linked_id in linked:
+                if linked_id not in neighbors and linked_id in summary_by_id:
+                    neighbors[linked_id] = depth
+                    next_frontier.append(linked_id)
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    neighbor_items = []
+    for nid, depth in sorted(neighbors.items()):
+        if nid == node_id:
+            continue
+        n = summary_by_id.get(nid, {})
+        neighbor_items.append({
+            "id": nid,
+            "text": n.get("text", ""),
+            "truth_value": n.get("truth_value", "IN"),
+            "source": n.get("source", ""),
+            "depth": depth,
+        })
+
+    return {
+        "node": center,
+        "neighbors": neighbor_items,
+        "radius": radius,
+    }
+
+
 def compact(domain_id: UUID, budget: int = 500, visible_to: list[str] | None = None) -> str:
     """Generate a token-budgeted summary of the belief network."""
     if _is_sqlite():
