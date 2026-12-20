@@ -116,20 +116,27 @@ def _execute_tool(tool_name: str, args: dict, domain_ids: list[UUID], visible_to
         if tool_name == "search_beliefs":
             all_belief_ctx = []
             all_chunk_ctx = []
+            all_vector_ctx = []
+            from reasons_service.db.search import search_embeddings
             for did in domain_ids:
                 belief_ctx, _ = quick_belief_search(did, args["query"], 20)
                 chunk_ctx, _ = search_source_chunks(did, args["query"], 10)
+                vector_ctx, _ = search_embeddings(did, args["query"], 10)
                 if belief_ctx:
                     all_belief_ctx.append(belief_ctx)
                 if chunk_ctx:
                     all_chunk_ctx.append(chunk_ctx)
-            if not all_belief_ctx and not all_chunk_ctx:
+                if vector_ctx:
+                    all_vector_ctx.append(vector_ctx)
+            if not all_belief_ctx and not all_chunk_ctx and not all_vector_ctx:
                 return json.dumps({"results": [], "message": "No results found. Try different keywords."})
             result = {}
             if all_belief_ctx:
                 result["belief_context"] = "\n".join(all_belief_ctx)
             if all_chunk_ctx:
                 result["source_context"] = "\n".join(all_chunk_ctx)
+            if all_vector_ctx:
+                result["vector_context"] = "\n".join(all_vector_ctx)
             return json.dumps(result)
         elif tool_name == "show_belief":
             for did in domain_ids:

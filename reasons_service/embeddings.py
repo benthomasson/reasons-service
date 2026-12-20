@@ -93,3 +93,47 @@ def embed_query(query: str) -> list[float]:
     model = _get_model()
     vectors = list(model.embed([query]))
     return vectors[0].tolist()
+
+
+def vector_search(domain_id: UUID, query: str, limit: int = 10) -> list[dict]:
+    """Indexed vector similarity search over the embeddings table.
+
+    Uses pgvector cosine distance (`<=>`) against the HNSW index
+    (idx_embeddings_hnsw) so retrieval does not scan every row.
+
+    Returns a list of dicts with keys: source_table, source_id, label,
+    distance. Returns [] on SQLite, when pgvector/fastembed is
+    unavailable, or when nothing matches.
+    """
+    if settings.db_backend == "sqlite" or Embedding is None:
+        return []
+
+    try:
+        query_vector = embed_query(query)
+    except Exception:
+        # Missing model files or embedding failure — degrade gracefully.
+        return []
+
+    pid = str(domain_id)
+    with get_sync_session() as session:
+        rows = session.execute(
+            sa_text(
+                "SELECT source_table, source_id, label, "
+                "embedding <=> CAST(:qv AS vector) AS distance "
+                "FROM embeddings "
+                "WHERE domain_id = :pid "
+                "ORDER BY embedding <=> CAST(:qv AS vector) "
+                "LIMIT :lim"
+            ),
+            {"pid": pid, "qv": str(query_vector), "lim": limit},
+        ).all()
+
+    return [
+        {
+            "source_table": r.source_table,
+            "source_id": r.source_id,
+            "label": r.label,
+            "distance": float(r.distance),
+        }
+        for r in rows
+    ]
