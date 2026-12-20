@@ -167,6 +167,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=refresh,
                 client_id=client.client_id,
                 scopes=scopes,
+                expires_at=expires_at,
                 subject=authorization_code.subject,
             ))
             await session.commit()
@@ -231,6 +232,7 @@ class ReasonsOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 token=new_refresh,
                 client_id=client.client_id,
                 scopes=validated_scopes,
+                expires_at=expires_at,
                 subject=refresh_token.subject,
             ))
             await session.commit()

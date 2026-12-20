@@ -328,7 +328,7 @@ class McpRefreshToken(Base):
     token = Column(String, primary_key=True)
     client_id = Column(String, nullable=False)
     scopes = Column(JSON, default=list)
-    expires_at = Column(Integer)
+    expires_at = Column(Integer, nullable=False)
     subject = Column(String)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
