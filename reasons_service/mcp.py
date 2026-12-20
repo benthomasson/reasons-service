@@ -8,7 +8,7 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.types import INVALID_PARAMS, ErrorData
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -46,12 +46,47 @@ if settings.google_client_id and settings.google_client_secret:
         ),
     }
 
+
+def _transport_security_settings():
+    """DNS rebinding protection for the MCP transport.
+
+    Restores the MCP SDK's Host/Origin validation. Requests must arrive with
+    a Host matching one of the configured hosts (the advertised MCP issuer and
+    the service base URL, with and without an explicit port), and browser
+    requests must either omit the Origin header (non-browser clients) or be
+    same-origin with one of them. Anything else is rejected.
+    """
+    from urllib.parse import urlparse
+
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    allowed_hosts: list[str] = []
+    allowed_origins: list[str] = []
+    for url in (settings.mcp_issuer_url, settings.mcp_base_url):
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host or host in allowed_hosts:
+            continue
+        allowed_hosts.extend([host, f"{host}:*"])
+        if parsed.scheme and parsed.netloc:
+            allowed_origins.extend([f"{parsed.scheme}://{parsed.netloc}", f"{parsed.scheme}://{host}:*"])
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
 mcp = FastMCP(
     "reasons-service",
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
-    transport_security={"enable_dns_rebinding_protection": False},
+    # Keep the MCP SDK's DNS rebinding protection enabled so Host/Origin
+    # headers are validated against the configured hosts instead of accepting
+    # browser-based clients from any origin.
+    transport_security=_transport_security_settings(),
     **_auth_kwargs,
 )
 
@@ -172,16 +207,28 @@ def _headers() -> dict[str, str]:
 
 
 def _require_scope(*scopes: str) -> None:
-    """Check that the MCP access token has at least one of the required scopes."""
+    """Check that the MCP access token carries all of the required scopes.
+
+    Fails closed when OAuth is configured: a missing access token, a token
+    with an empty scope list, or a token missing any required scope raises.
+    When OAuth is not configured (dev deployments with no Google credentials)
+    there is no token to inspect, so the boundary is the API key or network
+    trust instead.
+    """
     from mcp.server.auth.middleware.auth_context import get_access_token
 
     access_token = get_access_token()
+    if not access_token and not _provider:
+        return
     if not access_token:
-        return
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Authentication required: no MCP access token"))
     if not access_token.scopes:
-        return
-    if not any(s in access_token.scopes for s in scopes):
-        raise McpError(INVALID_PARAMS, f"Missing required scope: {' or '.join(scopes)}")
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Authentication required: token has no scopes"))
+    missing = [s for s in scopes if s not in access_token.scopes]
+    if missing:
+        raise McpError(
+            ErrorData(code=INVALID_PARAMS, message=f"Missing required scope(s): {' and '.join(missing)}")
+        )
 
 
 async def _resolve(domain: str) -> str:
