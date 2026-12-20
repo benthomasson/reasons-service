@@ -1,5 +1,6 @@
 """Evaluation runner — orchestrates questions across systems."""
 
+import asyncio
 import json
 import sys
 import time
@@ -8,7 +9,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from eval.scoring import MCScore, OpenEndedScore, judge_open_ended, score_mc
-from eval.systems import ClaudeCodeDriver, DriverResponse, ExpertServiceDriver
+from eval.systems import (
+    DEFAULT_TIMEOUT_SECONDS,
+    ClaudeCodeDriver,
+    DriverResponse,
+    ExpertServiceDriver,
+)
+
+# Fault-tolerance defaults: how many times a driver call is attempted before
+# the question is recorded as failed, and the base delay (seconds) for the
+# exponential backoff between attempts.
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_DELAY = 2.0
+# Maximum number of questions executed concurrently per system.
+DEFAULT_CONCURRENCY = 4
 
 
 @dataclass
@@ -76,17 +90,66 @@ class SystemResults:
         }
 
 
+def _validate_question(q: dict, q_type: str, source: Path) -> None:
+    """Validate a question dict against the contract the pipeline depends on.
+
+    Raises ValueError with a pointer to the offending question so malformed
+    inputs fail at load time instead of mid-evaluation.
+    """
+    where = f"{source.name}[{q.get('id', '<missing id>')}]"
+
+    if not isinstance(q, dict):
+        raise ValueError(f"{where}: question must be an object, got {type(q).__name__}")
+    if not isinstance(q.get("id"), str) or not q["id"].strip():
+        raise ValueError(f"{where}: 'id' must be a non-empty string")
+    if not isinstance(q.get("text"), str) or not q["text"].strip():
+        raise ValueError(f"{where}: 'text' must be a non-empty string")
+
+    if q_type == "mc":
+        choices = q.get("choices")
+        if not isinstance(choices, dict) or not choices:
+            raise ValueError(f"{where}: MC questions require a non-empty 'choices' mapping")
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in choices.items()):
+            raise ValueError(f"{where}: 'choices' must map letters to strings")
+        correct = q.get("correct")
+        if not isinstance(correct, str) or not correct.strip():
+            raise ValueError(f"{where}: MC questions require a non-empty 'correct' answer letter")
+        if correct.strip().lower() not in {k.lower() for k in choices}:
+            raise ValueError(
+                f"{where}: 'correct' ({correct.strip()!r}) must be one of the choice keys "
+                f"{sorted(choices)}"
+            )
+    elif q_type == "open_ended":
+        rubric = q.get("rubric")
+        if not isinstance(rubric, dict):
+            raise ValueError(f"{where}: open-ended questions require a 'rubric' object")
+        max_score = rubric.get("max_score", 10)
+        if not isinstance(max_score, int) or max_score < 1:
+            raise ValueError(f"{where}: rubric 'max_score' must be a positive integer")
+    else:
+        raise ValueError(f"{where}: unknown question type {q_type!r}")
+
+
 def load_questions(mc_path: Path | None, oe_path: Path | None) -> list[dict]:
-    """Load questions from JSON files."""
+    """Load and validate questions from JSON files."""
     questions = []
+    seen_ids: set[str] = set()
     if mc_path and mc_path.exists():
         data = json.loads(mc_path.read_text())
         for q in data["questions"]:
+            _validate_question(q, "mc", mc_path)
+            if q["id"] in seen_ids:
+                raise ValueError(f"{mc_path.name}: duplicate question id {q['id']!r}")
+            seen_ids.add(q["id"])
             q["type"] = "mc"
             questions.append(q)
     if oe_path and oe_path.exists():
         data = json.loads(oe_path.read_text())
         for q in data["questions"]:
+            _validate_question(q, "open_ended", oe_path)
+            if q["id"] in seen_ids:
+                raise ValueError(f"{oe_path.name}: duplicate question id {q['id']!r}")
+            seen_ids.add(q["id"])
             q["type"] = "open_ended"
             questions.append(q)
     return questions
@@ -101,16 +164,109 @@ def format_mc_question(q: dict) -> str:
     return "\n".join(lines)
 
 
-def get_driver(system_name: str, domain_id: str, base_url: str, aap_dir: str):
+def get_driver(
+    system_name: str,
+    domain_id: str,
+    base_url: str,
+    aap_dir: str,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+):
     """Create a driver for the given system name."""
     if system_name == "claude-code":
-        return ClaudeCodeDriver(cwd=aap_dir)
+        return ClaudeCodeDriver(cwd=aap_dir, timeout=timeout)
     elif system_name == "expert-service-gemini":
-        return ExpertServiceDriver(base_url, domain_id, "gemini-2.5-pro")
+        return ExpertServiceDriver(base_url, domain_id, "gemini-2.5-pro", timeout=timeout)
     elif system_name == "expert-service-claude":
-        return ExpertServiceDriver(base_url, domain_id, "claude-sonnet-4-5@20250929")
+        return ExpertServiceDriver(base_url, domain_id, "claude-sonnet-4-5@20250929", timeout=timeout)
     else:
         raise ValueError(f"Unknown system: {system_name}")
+
+
+async def ask_with_retries(
+    driver,
+    question_text: str,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+):
+    """Ask a driver a question, retrying transient failures with backoff.
+
+    Returns the DriverResponse on success. Raises the last exception after
+    `max_attempts` failed attempts.
+    """
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await driver.ask(question_text)
+        except Exception as e:  # noqa: BLE001 — any driver failure may be transient
+            last_error = e
+            if attempt < max_attempts:
+                delay = retry_delay * (2 ** (attempt - 1))
+                print(
+                    f"attempt {attempt}/{max_attempts} failed ({e}); retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                await asyncio.sleep(delay)
+    raise last_error
+
+
+async def _process_question(
+    driver,
+    q: dict,
+    index: int,
+    total: int,
+    max_attempts: int,
+    retry_delay: float,
+    semaphore: asyncio.Semaphore,
+) -> QuestionResult:
+    """Run one question through a driver with retries and score the response."""
+    q_type = q["type"]
+    q_text = format_mc_question(q) if q_type == "mc" else q["text"]
+
+    async with semaphore:
+        try:
+            response = await ask_with_retries(driver, q_text, max_attempts, retry_delay)
+        except Exception as e:
+            print(f"  [{index}/{total}] {q['id']}: ERROR — {e}", file=sys.stderr)
+            return QuestionResult(
+                question_id=q["id"],
+                question_type=q_type,
+                raw_response=f"ERROR: {e}",
+                tool_calls=[],
+                latency_seconds=0,
+            )
+
+    # Score
+    mc_score = None
+    oe_score = None
+
+    if q_type == "mc":
+        mc_score = score_mc(q, response.text)
+        status = "CORRECT" if mc_score.correct else f"WRONG (got={mc_score.extracted}, expected={mc_score.expected})"
+    else:
+        try:
+            oe_score = await judge_open_ended(q, response.text)
+            status = f"score={oe_score.total}/{oe_score.total_max}"
+        except Exception as e:
+            status = f"JUDGE ERROR — {e}"
+
+    cost_str = f", ${response.cost_usd:.4f}" if response.cost_usd else ""
+    print(
+        f"  [{index}/{total}] {q['id']}: {status} "
+        f"({response.latency_seconds:.1f}s, {len(response.tool_calls)} tools{cost_str})",
+        file=sys.stderr,
+    )
+
+    return QuestionResult(
+        question_id=q["id"],
+        question_type=q_type,
+        raw_response=response.text,
+        tool_calls=response.tool_calls,
+        latency_seconds=response.latency_seconds,
+        mc_score=mc_score,
+        oe_score=oe_score,
+        cost_usd=response.cost_usd,
+        num_turns=response.num_turns,
+    )
 
 
 async def run_evaluation(
@@ -120,8 +276,18 @@ async def run_evaluation(
     base_url: str = "http://localhost:8000",
     aap_dir: str = "~/git/aap-expert",
     limit: int | None = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict:
-    """Run all questions through all systems and score results."""
+    """Run all questions through all systems and score results.
+
+    Questions within a system execute concurrently (bounded by `concurrency`)
+    and each driver call is retried up to `max_attempts` times with
+    exponential backoff before the question is recorded as failed. Each
+    driver call is capped at `timeout` seconds.
+    """
     if limit:
         questions = questions[:limit]
 
@@ -129,7 +295,7 @@ async def run_evaluation(
     all_system_results = {}
 
     for system_name in systems:
-        driver = get_driver(system_name, domain_id, base_url, aap_dir)
+        driver = get_driver(system_name, domain_id, base_url, aap_dir, timeout=timeout)
         config = {"type": system_name}
         if isinstance(driver, ClaudeCodeDriver):
             config["cwd"] = driver.cwd
@@ -140,63 +306,24 @@ async def run_evaluation(
         total = len(questions)
 
         print(f"\n{'='*60}", file=sys.stderr)
-        print(f"System: {system_name} ({total} questions)", file=sys.stderr)
+        print(
+            f"System: {system_name} ({total} questions, concurrency={concurrency}, "
+            f"max_attempts={max_attempts})",
+            file=sys.stderr,
+        )
         print(f"{'='*60}", file=sys.stderr)
 
-        for i, q in enumerate(questions, 1):
-            q_type = q["type"]
-            q_text = format_mc_question(q) if q_type == "mc" else q["text"]
-
-            print(f"  [{i}/{total}] {q['id']}: ", end="", file=sys.stderr, flush=True)
-
-            try:
-                response = await driver.ask(q_text)
-            except Exception as e:
-                print(f"ERROR — {e}", file=sys.stderr)
-                sr.results.append(
-                    QuestionResult(
-                        question_id=q["id"],
-                        question_type=q_type,
-                        raw_response=f"ERROR: {e}",
-                        tool_calls=[],
-                        latency_seconds=0,
-                    )
-                )
-                continue
-
-            # Score
-            mc_score = None
-            oe_score = None
-
-            if q_type == "mc":
-                mc_score = score_mc(q, response.text)
-                status = "CORRECT" if mc_score.correct else f"WRONG (got={mc_score.extracted}, expected={mc_score.expected})"
-            else:
-                try:
-                    oe_score = await judge_open_ended(q, response.text)
-                    status = f"score={oe_score.total}/{oe_score.total_max}"
-                except Exception as e:
-                    status = f"JUDGE ERROR — {e}"
-
-            cost_str = f", ${response.cost_usd:.4f}" if response.cost_usd else ""
-            print(
-                f"{status} ({response.latency_seconds:.1f}s, {len(response.tool_calls)} tools{cost_str})",
-                file=sys.stderr,
-            )
-
-            sr.results.append(
-                QuestionResult(
-                    question_id=q["id"],
-                    question_type=q_type,
-                    raw_response=response.text,
-                    tool_calls=response.tool_calls,
-                    latency_seconds=response.latency_seconds,
-                    mc_score=mc_score,
-                    oe_score=oe_score,
-                    cost_usd=response.cost_usd,
-                    num_turns=response.num_turns,
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        tasks = [
+            asyncio.create_task(
+                _process_question(
+                    driver, q, i, total, max_attempts, retry_delay, semaphore
                 )
             )
+            for i, q in enumerate(questions, 1)
+        ]
+        # Preserve question order regardless of completion order.
+        sr.results = list(await asyncio.gather(*tasks))
 
         # Print system summary
         s = sr.summary()

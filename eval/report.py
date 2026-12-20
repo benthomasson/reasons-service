@@ -4,9 +4,64 @@ import json
 import sys
 from pathlib import Path
 
+from eval.runner import QuestionResult
+
+
+def validate_results(results: dict) -> dict:
+    """Validate a results payload against the runner's result schema.
+
+    Raises ValueError describing the first structural problem found, so a
+    malformed artifact cannot silently produce a misleading report.
+    """
+    if not isinstance(results, dict):
+        raise ValueError(f"results must be an object, got {type(results).__name__}")
+
+    meta = results.get("metadata")
+    if not isinstance(meta, dict):
+        raise ValueError("results['metadata'] must be an object")
+    for key in ("started_at", "question_count", "systems"):
+        if key not in meta:
+            raise ValueError(f"results['metadata'] is missing {key!r}")
+
+    systems = results.get("systems")
+    if not isinstance(systems, dict) or not systems:
+        raise ValueError("results['systems'] must be a non-empty object")
+
+    for name, system in systems.items():
+        if not isinstance(system, dict):
+            raise ValueError(f"results['systems'][{name!r}] must be an object")
+        for key in ("config", "summary", "results"):
+            if key not in system:
+                raise ValueError(f"system {name!r} is missing {key!r}")
+        if not isinstance(system["summary"], dict):
+            raise ValueError(f"system {name!r}: 'summary' must be an object")
+        if not isinstance(system["results"], list):
+            raise ValueError(f"system {name!r}: 'results' must be a list")
+
+        for r in system["results"]:
+            if not isinstance(r, dict):
+                raise ValueError(f"system {name!r}: each result must be an object")
+            try:
+                QuestionResult(
+                    question_id=r["question_id"],
+                    question_type=r["question_type"],
+                    raw_response=r["raw_response"],
+                    tool_calls=r["tool_calls"],
+                    latency_seconds=r["latency_seconds"],
+                )
+            except (KeyError, TypeError) as e:
+                raise ValueError(
+                    f"system {name!r}: result for "
+                    f"{r.get('question_id', '<unknown question>')!r} does not match the "
+                    f"QuestionResult schema ({e})"
+                ) from e
+
+    return results
+
 
 def generate_report(results: dict) -> str:
     """Generate a markdown comparison report."""
+    validate_results(results)
     meta = results["metadata"]
     systems = results["systems"]
     system_names = list(systems.keys())
@@ -215,7 +270,7 @@ def main():
         sys.exit(1)
 
     results_path = Path(sys.argv[1])
-    results = json.loads(results_path.read_text())
+    results = validate_results(json.loads(results_path.read_text()))
     report = generate_report(results)
 
     # Write markdown report alongside JSON

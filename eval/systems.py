@@ -19,11 +19,15 @@ class DriverResponse:
     num_turns: int | None = None
 
 
+DEFAULT_TIMEOUT_SECONDS = 300.0
+
+
 class ClaudeCodeDriver:
     """Run claude -p from a knowledge base directory."""
 
-    def __init__(self, cwd: str):
+    def __init__(self, cwd: str, timeout: float = DEFAULT_TIMEOUT_SECONDS):
         self.cwd = os.path.expanduser(cwd)
+        self.timeout = timeout
 
     async def ask(self, question: str) -> DriverResponse:
         prompt = (
@@ -42,7 +46,7 @@ class ClaudeCodeDriver:
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
         elapsed = time.monotonic() - t0
 
         text = stdout.decode()
@@ -98,10 +102,13 @@ class ClaudeCodeDriver:
 class ExpertServiceDriver:
     """Call expert-service chat API with SSE streaming."""
 
-    def __init__(self, base_url: str, domain_id: str, model: str):
+    def __init__(
+        self, base_url: str, domain_id: str, model: str, timeout: float = DEFAULT_TIMEOUT_SECONDS
+    ):
         self.base_url = base_url.rstrip("/")
         self.domain_id = domain_id
         self.model = model
+        self.timeout = timeout
 
     async def ask(self, question: str) -> DriverResponse:
         prompt = f"{question}\n\nEnd your response with:\nANSWER: <letter>"
@@ -117,7 +124,7 @@ class ExpertServiceDriver:
         current_event = None
 
         t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout)) as client:
             async with client.stream("POST", url, json=payload) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():

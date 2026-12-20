@@ -6,7 +6,14 @@ import json
 import sys
 from pathlib import Path
 
-from eval.runner import load_questions, run_evaluation
+from eval.runner import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY,
+    load_questions,
+    run_evaluation,
+)
+from eval.systems import DEFAULT_TIMEOUT_SECONDS
 
 EVAL_DIR = Path(__file__).parent
 ALL_SYSTEMS = ["claude-code", "expert-service-gemini", "expert-service-claude"]
@@ -54,6 +61,30 @@ def main():
         default=None,
         help="Output JSON path (default: eval/results/YYYY-MM-DD_run.json)",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-question driver timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=None,
+        help="Attempts per question before recording it as failed (default: 3)",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=None,
+        help="Base delay in seconds for retry backoff (default: 2)",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Maximum questions evaluated concurrently per system (default: 4)",
+    )
 
     args = parser.parse_args()
 
@@ -81,6 +112,10 @@ def main():
             base_url=args.base_url,
             aap_dir=args.aap_dir,
             limit=args.limit,
+            max_attempts=args.max_attempts or DEFAULT_MAX_ATTEMPTS,
+            retry_delay=(DEFAULT_RETRY_DELAY if args.retry_delay is None else args.retry_delay),
+            concurrency=args.concurrency or DEFAULT_CONCURRENCY,
+            timeout=(DEFAULT_TIMEOUT_SECONDS if args.timeout is None else args.timeout),
         )
     )
 
