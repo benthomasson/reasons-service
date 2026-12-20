@@ -189,6 +189,37 @@ async def _verify_mcp_access_token(token: str) -> str | None:
     return access.subject
 
 
+async def _validate_tenant_header(request: Request, session: AsyncSession, user: UserInfo) -> None:
+    """Enforce a caller-supplied X-Tenant-ID against the user's memberships.
+
+    MCP forwards the acting user's tenant via X-Tenant-ID. When present it
+    must match a tenant the user belongs to (or their default tenant),
+    otherwise the request is rejected — the header is a binding assertion,
+    not an advisory hint, so a mismatching or foreign tenant cannot be
+    smuggled in to widen the caller's scope.
+    """
+    tenant_id = request.headers.get("X-Tenant-ID")
+    if not tenant_id:
+        return
+    if user.tenant_id == tenant_id:
+        return
+    try:
+        result = await session.execute(
+            select(TenantMember.tenant_id).where(
+                TenantMember.tenant_id == tenant_id,
+                TenantMember.user_email == user.identity,
+            )
+        )
+        if result.first():
+            return
+    except Exception:
+        logger.debug("Tenant membership query failed (table may not exist)", exc_info=True)
+    raise HTTPException(
+        status_code=403,
+        detail="Requested tenant is not accessible for this identity",
+    )
+
+
 def _personal_tenant_slug(email: str) -> str:
     """Injective slug: a@b.c -> personal-a_at_b-c (no collisions)."""
     return "personal-" + email.replace("@", "_at_").replace(".", "-")
@@ -374,6 +405,7 @@ async def verify_auth(
                 db_user = await _auto_register(email, email, session)
             if db_user:
                 user = _user_info(db_user)
+                await _validate_tenant_header(request, session, user)
                 request.state.user = user
                 return user
             else:
@@ -390,6 +422,7 @@ async def verify_auth(
                 db_user = await _auto_register(email, email, session)
             if db_user:
                 user = _user_info(db_user)
+                await _validate_tenant_header(request, session, user)
                 request.state.user = user
                 return user
             else:
