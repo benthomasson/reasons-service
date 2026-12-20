@@ -6,6 +6,23 @@ import os
 import re
 from dataclasses import dataclass
 
+# Per-question judge timeout (seconds). Overridable via EVAL_JUDGE_TIMEOUT_SECONDS.
+DEFAULT_JUDGE_TIMEOUT_SECONDS = 120
+
+
+def _resolve_timeout(env: os._Environ, default: float) -> float:
+    """Resolve a timeout from the environment, falling back to the default."""
+    raw = env.get("EVAL_JUDGE_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value <= 0 or value != value or value in (float("inf"), float("-inf")):
+        return default
+    return value
+
 
 def extract_answer(response: str) -> str:
     """Extract the answer letter from LLM response.
@@ -117,6 +134,8 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
         response=response,
     )
 
+    timeout = _resolve_timeout(os.environ, DEFAULT_JUDGE_TIMEOUT_SECONDS)
+
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
     proc = await asyncio.create_subprocess_exec(
         "claude", "-p", prompt,
@@ -124,7 +143,7 @@ async def judge_open_ended(question: dict, response: str) -> OpenEndedScore:
         stderr=asyncio.subprocess.PIPE,
         env=env,
     )
-    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     judge_text = stdout.decode()
 
     # Parse scores

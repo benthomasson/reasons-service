@@ -9,6 +9,23 @@ from uuid import uuid4
 
 import httpx
 
+# Per-question driver timeouts (seconds). Overridable via EVAL_DRIVER_TIMEOUT_SECONDS.
+DEFAULT_DRIVER_TIMEOUT_SECONDS = 300.0
+
+
+def _resolve_timeout(env: os._Environ, default: float) -> float:
+    """Resolve a driver timeout from the environment, falling back to the default."""
+    raw = env.get("EVAL_DRIVER_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value <= 0 or value != value or value in (float("inf"), float("-inf")):
+        return default
+    return value
+
 
 @dataclass
 class DriverResponse:
@@ -22,8 +39,13 @@ class DriverResponse:
 class ClaudeCodeDriver:
     """Run claude -p from a knowledge base directory."""
 
-    def __init__(self, cwd: str):
+    def __init__(self, cwd: str, timeout_seconds: float | None = None):
         self.cwd = os.path.expanduser(cwd)
+        self.timeout_seconds = (
+            _resolve_timeout(os.environ, DEFAULT_DRIVER_TIMEOUT_SECONDS)
+            if timeout_seconds is None
+            else timeout_seconds
+        )
 
     async def ask(self, question: str) -> DriverResponse:
         prompt = (
@@ -42,7 +64,9 @@ class ClaudeCodeDriver:
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=self.timeout_seconds
+        )
         elapsed = time.monotonic() - t0
 
         text = stdout.decode()
@@ -98,10 +122,21 @@ class ClaudeCodeDriver:
 class ExpertServiceDriver:
     """Call expert-service chat API with SSE streaming."""
 
-    def __init__(self, base_url: str, domain_id: str, model: str):
+    def __init__(
+        self,
+        base_url: str,
+        domain_id: str,
+        model: str,
+        timeout_seconds: float | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.domain_id = domain_id
         self.model = model
+        self.timeout_seconds = (
+            _resolve_timeout(os.environ, DEFAULT_DRIVER_TIMEOUT_SECONDS)
+            if timeout_seconds is None
+            else timeout_seconds
+        )
 
     async def ask(self, question: str) -> DriverResponse:
         prompt = f"{question}\n\nEnd your response with:\nANSWER: <letter>"
@@ -117,7 +152,9 @@ class ExpertServiceDriver:
         current_event = None
 
         t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout_seconds)
+        ) as client:
             async with client.stream("POST", url, json=payload) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():

@@ -1,7 +1,6 @@
 """Scoring for meta-expert synthesis quality — CIAK dimensions."""
 
 import asyncio
-import json
 import os
 import re
 from dataclasses import dataclass, field

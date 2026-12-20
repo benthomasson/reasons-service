@@ -5,8 +5,101 @@ import sys
 from pathlib import Path
 
 
+class ResultsValidationError(ValueError):
+    """Raised when a results document does not satisfy the eval output schema."""
+
+
+def _require(mapping: dict, key: str, context: str):
+    try:
+        return mapping[key]
+    except (KeyError, TypeError):
+        raise ResultsValidationError(f"{context}: missing required field '{key}'") from None
+
+
+def validate_results(results: object) -> dict:
+    """Validate a deserialized results document against the eval output schema.
+
+    This is the consumer-facing contract for eval results: `metadata` with
+    `started_at`, `completed_at`, `question_count`, and `systems`; per-system
+    `config`, `summary`, and `results`; per-result `question_id`,
+    `question_type`, `raw_response`, `tool_calls`, `latency_seconds`, and
+    `attempts`.
+    """
+    if not isinstance(results, dict):
+        raise ResultsValidationError(f"results must be an object, got {type(results).__name__}")
+
+    meta = _require(results, "metadata", "results")
+    if not isinstance(meta, dict):
+        raise ResultsValidationError("results.metadata must be an object")
+    for key in ("started_at", "completed_at"):
+        value = _require(meta, key, "results.metadata")
+        if not isinstance(value, str) or not value.strip():
+            raise ResultsValidationError(f"results.metadata.{key} must be a non-empty string")
+    question_count = _require(meta, "question_count", "results.metadata")
+    if not isinstance(question_count, int) or isinstance(question_count, bool) or question_count < 0:
+        raise ResultsValidationError("results.metadata.question_count must be a non-negative integer")
+    meta_systems = _require(meta, "systems", "results.metadata")
+    if not isinstance(meta_systems, list) or not all(isinstance(s, str) for s in meta_systems):
+        raise ResultsValidationError("results.metadata.systems must be a list of strings")
+
+    systems = _require(results, "systems", "results")
+    if not isinstance(systems, dict) or not systems:
+        raise ResultsValidationError("results.systems must be a non-empty object")
+    for name, system in systems.items():
+        context = f"results.systems[{name!r}]"
+        if not isinstance(system, dict):
+            raise ResultsValidationError(f"{context} must be an object")
+        if not isinstance(_require(system, "config", context), dict):
+            raise ResultsValidationError(f"{context}.config must be an object")
+
+        summary = _require(system, "summary", context)
+        if not isinstance(summary, dict):
+            raise ResultsValidationError(f"{context}.summary must be an object")
+        for key in (
+            "mc_correct",
+            "mc_total",
+            "oe_total",
+            "avg_latency",
+            "avg_tool_calls",
+        ):
+            value = _require(summary, key, f"{context}.summary")
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ResultsValidationError(f"{context}.summary.{key} must be a number")
+        for key in ("mc_accuracy", "oe_avg_normalized"):
+            value = _require(summary, key, f"{context}.summary")
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ResultsValidationError(f"{context}.summary.{key} must be a number")
+
+        question_results = _require(system, "results", context)
+        if not isinstance(question_results, list):
+            raise ResultsValidationError(f"{context}.results must be a list")
+        for i, r in enumerate(question_results, 1):
+            rctx = f"{context}.results[{i}]"
+            if not isinstance(r, dict):
+                raise ResultsValidationError(f"{rctx} must be an object")
+            for key in ("question_id", "question_type", "raw_response"):
+                value = _require(r, key, rctx)
+                if not isinstance(value, str):
+                    raise ResultsValidationError(f"{rctx}.{key} must be a string")
+            if r["question_type"] not in ("mc", "open_ended"):
+                raise ResultsValidationError(
+                    f"{rctx}.question_type must be 'mc' or 'open_ended', got {r['question_type']!r}"
+                )
+            if not isinstance(_require(r, "tool_calls", rctx), list):
+                raise ResultsValidationError(f"{rctx}.tool_calls must be a list")
+            latency = _require(r, "latency_seconds", rctx)
+            if not isinstance(latency, (int, float)) or isinstance(latency, bool) or latency < 0:
+                raise ResultsValidationError(f"{rctx}.latency_seconds must be a non-negative number")
+            attempts = _require(r, "attempts", rctx)
+            if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+                raise ResultsValidationError(f"{rctx}.attempts must be a positive integer")
+
+    return results
+
+
 def generate_report(results: dict) -> str:
     """Generate a markdown comparison report."""
+    validate_results(results)
     meta = results["metadata"]
     systems = results["systems"]
     system_names = list(systems.keys())
@@ -215,7 +308,7 @@ def main():
         sys.exit(1)
 
     results_path = Path(sys.argv[1])
-    results = json.loads(results_path.read_text())
+    results = validate_results(json.loads(results_path.read_text()))
     report = generate_report(results)
 
     # Write markdown report alongside JSON
